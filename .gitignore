@@ -1,0 +1,7 @@
+bin/
+obj/
+.vs/
+*.user
+
+# Saídas da simulação (regeneradas a cada execução)
+saida/
