@@ -2,6 +2,8 @@ using dss_sharp;
 
 namespace ProjetoDSS;
 
+public class NaoConvergiuException(string mensagem) : Exception(mensagem);
+
 public class Simulador
 {
     readonly DSS dss = new();
@@ -11,12 +13,19 @@ public class Simulador
     public void Cmd(FormattableString comando) =>
         dss.Text.Command = FormattableString.Invariant(comando);
 
-    // Recompila o circuito do zero e cria um PV por carga com Pmpp = fator x kW da carga.
+    // Janelas de carga/descarga das baterias (definidas a partir do caso com violação)
+    public Despacho? Despacho { get; set; }
+
+    readonly List<string> nomesBaterias = new();
+
+    // Recompila o circuito do zero, cria um PV por carga com Pmpp = fator x kW da carga e as baterias.
     // Recompilar a cada iteração garante que taps de regulador etc. não "herdem" o estado anterior.
-    public double MontarCircuito(double fator)
+    public double MontarCircuito(double fator, IReadOnlyList<Bateria>? baterias = null)
     {
         dss.Text.Command = $"Compile \"{Config.CaminhoDss}\"";
         AdicionarMedidor();
+        nomesBaterias.Clear();
+        if (baterias is { Count: > 0 }) AdicionarBaterias(baterias);
         if (fator <= 0) return 0;
 
         dss.Text.Command = Config.CmdCurvaSolar;
@@ -38,6 +47,50 @@ public class Simulador
             Cmd($"New PVSystem.GD_{gd.nome} phases={gd.fases} bus1={gd.bus} kV={gd.kv} kVA={kva:F2} Pmpp={pmpp:F2} irradiance=1 daily=CurvaSolar");
         }
         return totalKw;
+    }
+
+    // Storage trifásico em modo "follow": segue a curva do Despacho (negativo = carrega, positivo = descarrega)
+    void AdicionarBaterias(IReadOnlyList<Bateria> baterias)
+    {
+        if (Despacho is null) throw new InvalidOperationException("Defina Simulador.Despacho antes de simular baterias.");
+        var circ = dss.ActiveCircuit;
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+
+        var socInicial = new Dictionary<string, double>();
+        foreach (var modelo in baterias.Select(b => b.Modelo).Distinct())
+        {
+            var (mult, soc0) = Despacho.Curva(modelo);
+            socInicial[modelo.Id] = soc0;
+            string pontos = string.Join(" ", mult.Select(m => m.ToString("F5", inv)));
+            Cmd($"New LoadShape.Despacho_{modelo.Id} npts=24 interval=1 mult=({pontos})");
+        }
+
+        for (int i = 0; i < baterias.Count; i++)
+        {
+            var (barra, m) = baterias[i];
+            circ.SetActiveBus(barra);
+            double kvLL = circ.ActiveBus.kVBase * Math.Sqrt(3);
+            string nome = $"BAT{i + 1}_{barra}";
+            Cmd($"New Storage.{nome} phases=3 bus1={barra} kV={kvLL:F3} kWrated={m.KW} kWhrated={m.KWh} kva={m.KW} %reserve={Config.ReservaPct} %stored={socInicial[m.Id]:F3} %EffCharge={Config.EficienciaPct} %EffDischarge={Config.EficienciaPct} %IdlingkW=0 dispmode=follow daily=Despacho_{m.Id}");
+            nomesBaterias.Add(nome);
+        }
+    }
+
+    // Barras onde dá para instalar um BESS trifásico: têm as 3 fases e não são a referência da fonte
+    public List<string> BarrasCandidatas()
+    {
+        MontarCircuito(0);
+        var circ = dss.ActiveCircuit;
+        var candidatas = new List<string>();
+        foreach (string barra in circ.AllBusNames)
+        {
+            if (Config.BarrasIgnoradas.Contains(NomeBarra(barra))) continue;
+            circ.SetActiveBus(barra);
+            var nos = circ.ActiveBus.Nodes;
+            if (nos.Contains(1) && nos.Contains(2) && nos.Contains(3) && circ.ActiveBus.kVBase > 0)
+                candidatas.Add(NomeBarra(barra));
+        }
+        return candidatas;
     }
 
     // EnergyMeter no primeiro elemento ligado à fonte: sem ele o OpenDSS não calcula
@@ -62,9 +115,9 @@ public class Simulador
 
     // Roda as 24 horas passo a passo e guarda, por hora e por barra, as tensões e potências.
     // pararNaHora deixa o circuito resolvido naquela hora (para exportar relatórios/perfil).
-    public ResultadoDia SimularDia(double fator, int pararNaHora = 24)
+    public ResultadoDia SimularDia(double fator, IReadOnlyList<Bateria>? baterias = null, int pararNaHora = 24)
     {
-        double kwGd = MontarCircuito(fator);
+        double kwGd = MontarCircuito(fator, baterias);
         var circ = dss.ActiveCircuit;
 
         dss.Text.Command = "Set Mode=Daily Number=1 StepSize=1h";
@@ -81,7 +134,7 @@ public class Simulador
         {
             dss.Text.Command = "Solve";
             if (!circ.Solution.Converged)
-                throw new Exception($"Não convergiu (fator={fator}, passo={passo})");
+                throw new NaoConvergiuException($"Não convergiu (fator={fator:F4}, hora={passo})");
 
             int hora = circ.Solution.Hour;
             string[] nos = circ.AllNodeNames;
@@ -110,9 +163,21 @@ public class Simulador
             // TotalPower é negativo quando a subestação injeta no circuito; negativo aqui = fluxo reverso
             double pSub = -circ.TotalPower[0];
             double perdas = circ.Losses[0] / 1000;
-            horas.Add(new ResultadoHora(hora, vMaxHora, vMinHora, pSub, pGd, perdas));
+
+            // Powers = kW entrando em cada condutor; invertido fica positivo quando a bateria injeta
+            double pBat = 0;
+            foreach (var nome in nomesBaterias)
+            {
+                circ.SetActiveElement($"Storage.{nome}");
+                double[] s = circ.ActiveCktElement.Powers;
+                for (int k = 0; k < s.Length; k += 2) pBat -= s[k];
+            }
+            horas.Add(new ResultadoHora(hora, vMaxHora, vMinHora, pSub, pGd, perdas, pBat));
         }
-        return new ResultadoDia(fator, kwGd, vMax, noMax, horaMax, vMin, noMin, horaMin, vMaxBarra, vMinBarra, horas);
+        return new ResultadoDia(fator, kwGd, vMax, noMax, horaMax, vMin, noMin, horaMin, vMaxBarra, vMinBarra, horas)
+        {
+            Baterias = baterias ?? [],
+        };
     }
 
     // Busca binária entre o último fator sem violação e o primeiro com violação,

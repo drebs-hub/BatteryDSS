@@ -33,12 +33,13 @@ public static class Relatorios
     public static void ImprimirIteracao(ResultadoDia r) =>
         Console.WriteLine($"fator={r.Fator,7:F4} | GD={r.KwGd,8:F1} kW | Vmax={r.VMax:F4} pu ({r.NoVMax}, {r.HoraVMax}h)");
 
-    // Indicadores do sistema inteiro, lado a lado
-    public static void CompararResumo(ResultadoDia sem, ResultadoDia hc, ResultadoDia com)
+    // Indicadores do sistema inteiro, lado a lado (um cenário por coluna)
+    public static void CompararResumo(string titulo, string arquivo, params (string nome, ResultadoDia r)[] casos)
     {
-        var casos = new[] { ("Sem GD", sem), ("Hosting cap.", hc), ("Com violação", com) };
         var linhas = new (string nome, Func<ResultadoDia, string> valor)[]
         {
+            ("Baterias",                     r => r.Baterias.Count.ToString()),
+            ("Custo das baterias (R$)",      r => r.CustoBaterias.ToString("N0", br)),
             ("Fator de penetração",          r => r.Fator.ToString("F4", br)),
             ("GD instalada (kWp)",           r => r.KwGd.ToString("F1", br)),
             ("Vmax (pu)",                    r => r.VMax.ToString("F4", br)),
@@ -55,42 +56,69 @@ public static class Relatorios
             ("Barras em subtensão",          r => ContarBarras(r, sobre: false).ToString()),
         };
 
-        Console.WriteLine("\n===== COMPARAÇÃO DO SISTEMA: ANTES x DEPOIS DA GD =====");
-        Console.WriteLine($"{"Indicador",-30}" + string.Concat(casos.Select(c => $"{c.Item1,16}")));
+        // Largura de cada coluna = maior texto dela (nome do cenário ou valor) + 2
+        var larguras = casos.Select(c => 2 + Math.Max(c.nome.Length, linhas.Max(l => l.valor(c.r).Length))).ToArray();
+        Console.WriteLine($"\n===== {titulo} =====");
+        Console.WriteLine($"{"Indicador",-30}" + string.Concat(casos.Select((c, i) => c.nome.PadLeft(larguras[i]))));
         foreach (var (nome, valor) in linhas)
-            Console.WriteLine($"{nome,-30}" + string.Concat(casos.Select(c => $"{valor(c.Item2),16}")));
+            Console.WriteLine($"{nome,-30}" + string.Concat(casos.Select((c, i) => valor(c.r).PadLeft(larguras[i]))));
 
-        var csv = new StringBuilder("Indicador;" + string.Join(";", casos.Select(c => c.Item1)) + "\n");
+        var csv = new StringBuilder("Indicador;" + string.Join(";", casos.Select(c => c.nome)) + "\n");
         foreach (var (nome, valor) in linhas)
-            csv.AppendLine(nome.Trim() + ";" + string.Join(";", casos.Select(c => valor(c.Item2))));
-        SalvarCsv("comparacao_resumo.csv", csv);
+            csv.AppendLine(nome.Trim() + ";" + string.Join(";", casos.Select(c => valor(c.r))));
+        SalvarCsv(arquivo, csv);
     }
 
     static int ContarBarras(ResultadoDia r, bool sobre) =>
         r.VMaxBarra.Keys.Where(b => !Config.BarrasIgnoradas.Contains(b))
                         .Count(b => sobre ? r.VMaxBarra[b] > Config.LimiteSuperiorPu : r.VMinBarra[b] < Config.LimiteInferiorPu);
 
-    // Perfil ao longo do dia: mostra o efeito da GD concentrado nas horas de sol
-    public static void CompararHoras(ResultadoDia sem, ResultadoDia com)
+    // Perfil ao longo do dia, cenário "antes" x "depois" (Vmax, Vmin, subestação, GD e baterias)
+    public static void CompararHoras(string titulo, string arquivo, (string nome, ResultadoDia r) antes, (string nome, ResultadoDia r) depois)
     {
-        Console.WriteLine($"\n===== PERFIL HORÁRIO: SEM GD x FATOR {com.Fator:F4} =====");
-        Console.WriteLine($"{"Hora",4} | {"Vmax sem",9} {"Vmax com",9} | {"Psub sem",9} {"Psub com",9} | {"P GD",8} | {"Perdas sem",10} {"Perdas com",10}");
+        var (na, ra) = antes;
+        var (nd, rd) = depois;
+        Console.WriteLine($"\n===== {titulo} =====");
+        Console.WriteLine($"Colunas: [A] = {na} | [D] = {nd}   (P bat.: + descarrega, - carrega)");
+        Console.WriteLine($"{"Hora",4} | {"Vmax A",7} {"Vmax D",7} | {"Vmin A",7} {"Vmin D",7} | {"Psub A",8} {"Psub D",8} | {"P GD",7} {"P bat.",8} | {"Perdas A",8} {"Perdas D",8}");
 
-        var csv = new StringBuilder("Hora;Vmax sem GD (pu);Vmax com GD (pu);Vmin sem GD (pu);Vmin com GD (pu);" +
-                                    "P subestação sem GD (kW);P subestação com GD (kW);P GD (kW);Perdas sem GD (kW);Perdas com GD (kW)\n");
-        for (int i = 0; i < sem.Horas.Count; i++)
+        var csv = new StringBuilder($"Hora;Vmax {na} (pu);Vmax {nd} (pu);Vmin {na} (pu);Vmin {nd} (pu);" +
+                                    $"P subestação {na} (kW);P subestação {nd} (kW);P GD {nd} (kW);P baterias {nd} (kW);Perdas {na} (kW);Perdas {nd} (kW)\n");
+        for (int i = 0; i < ra.Horas.Count; i++)
         {
-            var a = sem.Horas[i];
-            var b = com.Horas[i];
-            string alerta = b.VMax > Config.LimiteSuperiorPu ? "  <-- >1,05" : "";
-            Console.WriteLine($"{a.Hora,4} | {a.VMax,9:F4} {b.VMax,9:F4} | {a.PSubKw,9:F1} {b.PSubKw,9:F1} | {b.PGdKw,8:F1} | {a.PerdasKw,10:F1} {b.PerdasKw,10:F1}{alerta}");
+            var a = ra.Horas[i];
+            var d = rd.Horas[i];
+            string alerta = (d.VMax > Config.LimiteSuperiorPu ? "  <-- sobretensão" : "") + (d.VMin < Config.LimiteInferiorPu ? "  <-- subtensão" : "");
+            Console.WriteLine($"{a.Hora,4} | {a.VMax,7:F4} {d.VMax,7:F4} | {a.VMin,7:F4} {d.VMin,7:F4} | {a.PSubKw,8:F1} {d.PSubKw,8:F1} | {d.PGdKw,7:F1} {d.PBatKw,8:F1} | {a.PerdasKw,8:F1} {d.PerdasKw,8:F1}{alerta}");
             csv.AppendLine(string.Join(";", a.Hora,
-                a.VMax.ToString("F4", br), b.VMax.ToString("F4", br),
-                a.VMin.ToString("F4", br), b.VMin.ToString("F4", br),
-                a.PSubKw.ToString("F2", br), b.PSubKw.ToString("F2", br), b.PGdKw.ToString("F2", br),
-                a.PerdasKw.ToString("F2", br), b.PerdasKw.ToString("F2", br)));
+                a.VMax.ToString("F4", br), d.VMax.ToString("F4", br),
+                a.VMin.ToString("F4", br), d.VMin.ToString("F4", br),
+                a.PSubKw.ToString("F2", br), d.PSubKw.ToString("F2", br), d.PGdKw.ToString("F2", br), d.PBatKw.ToString("F2", br),
+                a.PerdasKw.ToString("F2", br), d.PerdasKw.ToString("F2", br)));
         }
-        SalvarCsv("comparacao_horaria.csv", csv);
+        SalvarCsv(arquivo, csv);
+    }
+
+    // Baterias escolhidas em cada solução, com custo
+    public static void ImprimirSolucoes(params OtimizadorBaterias.Solucao[] solucoes)
+    {
+        var csv = new StringBuilder("Solução;Viável;Barra;Modelo;kW;kWh;Custo (R$)\n");
+        foreach (var s in solucoes)
+        {
+            Console.WriteLine($"\n===== SOLUÇÃO: {s.Nome} =====");
+            Console.WriteLine(s.Viavel ? "Status: RESOLVIDO" : $"Status: NÃO RESOLVIDO com até {Config.MaxBaterias} baterias do catálogo");
+            Console.WriteLine($"{"Barra",-8} {"Modelo",-10} {"kW",7} {"kWh",7} {"Custo (R$)",14}");
+            foreach (var b in s.Baterias)
+            {
+                Console.WriteLine($"{b.Barra,-8} {b.Modelo.Id,-10} {b.Modelo.KW,7:F0} {b.Modelo.KWh,7:F0} {b.Modelo.Custo.ToString("N0", br),14}");
+                csv.AppendLine(string.Join(";", s.Nome, s.Viavel ? "sim" : "não", b.Barra, b.Modelo.Id,
+                    b.Modelo.KW.ToString(br), b.Modelo.KWh.ToString(br), b.Modelo.Custo.ToString("F2", br)));
+            }
+            Console.WriteLine($"{"TOTAL",-8} {s.Baterias.Count + " bateria(s)",-10} {s.Baterias.Sum(b => b.Modelo.KW),7:F0} {s.Baterias.Sum(b => b.Modelo.KWh),7:F0} {s.Custo.ToString("N0", br),14}");
+            Console.WriteLine($"Vmax: {s.Resultado.VMax:F4} pu ({s.Resultado.NoVMax}, {s.Resultado.HoraVMax}h) | " +
+                              $"Vmin: {s.Resultado.VMin:F4} pu ({s.Resultado.NoVMin}, {s.Resultado.HoraVMin}h)");
+        }
+        SalvarCsv("baterias.csv", csv);
     }
 
     // Pior tensão do dia em cada barra, nos três cenários
@@ -130,17 +158,14 @@ public static class Relatorios
     }
 
     // Mesmos dados do gráfico de perfil, em tabela
-    public static void ExportarPerfil(Perfil sem, Perfil com)
+    public static void ExportarPerfil(string arquivo, params Perfil[] perfis)
     {
-        var mapaCom = com.Pontos.ToDictionary(p => (p.Barra, p.Fase));
-        var csv = new StringBuilder($"Barra;Fase;Distância (km);V sem GD (pu);V com GD (pu);ΔV (pu)\n");
-        foreach (var p in sem.Pontos.OrderBy(p => p.DistKm).ThenBy(p => p.Barra).ThenBy(p => p.Fase))
-        {
-            double vCom = mapaCom[(p.Barra, p.Fase)].Pu;
+        var mapas = perfis.Select(p => p.Pontos.ToDictionary(x => (x.Barra, x.Fase))).ToArray();
+        var csv = new StringBuilder("Barra;Fase;Distância (km);" + string.Join(";", perfis.Select(p => $"V {p.Nome} (pu)")) + "\n");
+        foreach (var p in perfis[0].Pontos.OrderBy(p => p.DistKm).ThenBy(p => p.Barra).ThenBy(p => p.Fase))
             csv.AppendLine(string.Join(";", p.Barra, "ABC"[p.Fase - 1], p.DistKm.ToString("F3", br),
-                p.Pu.ToString("F4", br), vCom.ToString("F4", br), (vCom - p.Pu).ToString("F4", br)));
-        }
-        SalvarCsv("perfil_tensao.csv", csv);
+                string.Join(";", mapas.Select(m => m[(p.Barra, p.Fase)].Pu.ToString("F4", br)))));
+        SalvarCsv(arquivo, csv);
     }
 
     static void SalvarCsv(string nome, StringBuilder conteudo) =>

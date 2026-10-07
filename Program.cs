@@ -3,6 +3,13 @@ using ProjetoDSS;
 Relatorios.LimparSaida();
 var sim = new Simulador();
 
+// Resolve o dia até a hora pedida e lê o perfil de tensão x distância nesse instante
+Perfil PerfilNaHora(string nome, double fator, IReadOnlyList<Bateria>? baterias, int hora)
+{
+    sim.SimularDia(fator, baterias, pararNaHora: hora);
+    return sim.ColetarPerfil(nome);
+}
+
 // ---------- ETAPA 1: CASO BASE (SEM GD) ----------
 var casoBase = sim.SimularDia(0);
 Relatorios.Imprimir("CASO BASE (sem GD)", casoBase);
@@ -42,25 +49,68 @@ Relatorios.Imprimir("ÚLTIMO PONTO SEM VIOLAÇÃO (hosting capacity)", hostingCa
 Relatorios.Imprimir("PONTO DE QUEBRA (primeira violação)", quebra);
 
 // ---------- COMPARAÇÃO ANTES x DEPOIS DA GD ----------
-Relatorios.CompararResumo(casoBase, hostingCapacity, quebra);
-Relatorios.CompararHoras(casoBase, quebra);
+Relatorios.CompararResumo("COMPARAÇÃO DO SISTEMA: ANTES x DEPOIS DA GD", "comparacao_resumo.csv",
+    ("Sem GD", casoBase), ("Hosting cap.", hostingCapacity), ("Com violação", quebra));
+Relatorios.CompararHoras($"PERFIL HORÁRIO: SEM GD x PONTO DE QUEBRA", "comparacao_horaria.csv",
+    ("Sem GD", casoBase), ("Ponto de quebra", quebra));
 Relatorios.CompararBarras(casoBase, hostingCapacity, quebra);
 Relatorios.ExportarVarredura(varredura);
 
 // Perfil de tensão x distância na hora crítica, sem GD e no ponto de quebra
 int horaCritica = quebra.HoraVMax;
-sim.SimularDia(0, pararNaHora: horaCritica);
-var perfilSem = sim.ColetarPerfil("Sem GD");
-sim.SimularDia(quebra.Fator, pararNaHora: horaCritica);
-var perfilCom = sim.ColetarPerfil($"Com GD ({quebra.KwGd:F0} kWp)");
+var perfilSem = PerfilNaHora("Sem GD", 0, null, horaCritica);
+var perfilQuebra = PerfilNaHora($"Com GD ({quebra.KwGd:F0} kWp)", quebra.Fator, null, horaCritica);
 
 // O circuito está no ponto de quebra, na hora crítica: relatórios nativos do OpenDSS desse estado
 sim.ExportarRelatoriosOpenDss(Config.PastaSaida);
-Relatorios.ExportarPerfil(perfilSem, perfilCom);
-GraficoPerfil.Gerar(Path.Combine(Config.PastaSaida, "perfil_tensao.html"), perfilSem, perfilCom, quebra);
+Relatorios.ExportarPerfil("perfil_tensao.csv", perfilSem, perfilQuebra);
+GraficoPerfil.Gerar(Path.Combine(Config.PastaSaida, "perfil_tensao.html"),
+    $"Hora crítica {horaCritica}h · ponto de quebra com {quebra.KwGd:N0} kWp de GD (fator {quebra.Fator:F4})",
+    [perfilSem, perfilQuebra]);
 
-Console.WriteLine($"\nSaídas exportadas em {Config.PastaSaida} (gráfico: perfil_tensao.html)");
+// ---------- ETAPA 3: BATERIAS ----------
+double fatorEtapa3 = quebra.Fator * Config.MultiplicadorGdEtapa3;
+var cenario = Config.MultiplicadorGdEtapa3 == 1.0 ? quebra : sim.SimularDia(fatorEtapa3);
+Relatorios.Imprimir($"ETAPA 3 — CENÁRIO PARA ALOCAÇÃO DE BATERIAS ({Config.MultiplicadorGdEtapa3:F2} x ponto de quebra)", cenario);
 
-// ---------- ETAPA 3: BATERIAS (próximo passo) ----------
-// TODO: com o circuito no estado "quebra", escolher barras e adicionar Storage
-// até que SimularDia volte a ter VMax <= Config.LimiteSuperiorPu.
+sim.Despacho = Despacho.APartirDe(cenario);
+Console.WriteLine($"Despacho: carga nas horas [{string.Join(", ", sim.Despacho.HorasCarga)}] " +
+                  $"| descarga nas horas [{string.Join(", ", sim.Despacho.HorasDescarga)}]");
+
+var otimizador = new OtimizadorBaterias(sim, fatorEtapa3);
+
+// Fase 1 (obrigatória): eliminar a sobretensão sem piorar a subtensão que já existia
+var solSobre = otimizador.Resolver("Sobretensão", Math.Min(Config.LimiteInferiorPu, cenario.VMin));
+var solucoes = new List<OtimizadorBaterias.Solucao> { solSobre };
+
+// Fase 2 (desejável): partindo da fase 1, também corrigir a subtensão (descarga noturna)
+if (solSobre.Viavel && solSobre.Resultado.VMin < Config.LimiteInferiorPu)
+    solucoes.Add(otimizador.Resolver("Sobretensão + subtensão", Config.LimiteInferiorPu, solSobre));
+
+Relatorios.ImprimirSolucoes([.. solucoes]);
+
+var final = solucoes.LastOrDefault(s => s.Viavel) ?? solSobre;
+Relatorios.CompararResumo("ETAPA 3: SEM GD x COM GD x COM BATERIAS", "comparacao_resumo_baterias.csv",
+    [("Sem GD", casoBase), ("Com GD", cenario), .. solucoes.Select(s => ($"Bat.: {s.Nome}", s.Resultado))]);
+Relatorios.CompararHoras($"PERFIL HORÁRIO: COM GD x COM BATERIAS ({final.Nome})", "comparacao_horaria_baterias.csv",
+    ("Com GD", cenario), ("Com baterias", final.Resultado));
+
+// Perfis com baterias: na hora de sobretensão (dia) e na de subtensão (noite)
+string nomeBat = $"Com GD + baterias ({final.Baterias.Count})";
+foreach (var (arquivo, hora, quando) in new[] { ("perfil_baterias_dia", cenario.HoraVMax, "sobretensão"),
+                                                 ("perfil_baterias_noite", cenario.HoraVMin, "subtensão") })
+{
+    var perfis = new[]
+    {
+        PerfilNaHora("Sem GD", 0, null, hora),
+        PerfilNaHora($"Com GD ({cenario.KwGd:F0} kWp)", fatorEtapa3, null, hora),
+        PerfilNaHora(nomeBat, fatorEtapa3, final.Baterias, hora),
+    };
+    Relatorios.ExportarPerfil(arquivo + ".csv", perfis);
+    GraficoPerfil.Gerar(Path.Combine(Config.PastaSaida, arquivo + ".html"),
+        $"Hora {hora}h (pior {quando} do cenário com GD) · baterias: {final.Nome}, R$ {final.Custo:N0}",
+        perfis, final.Baterias);
+}
+
+Console.WriteLine($"\nSaídas exportadas em {Config.PastaSaida}");
+Console.WriteLine("Gráficos: perfil_tensao.html, perfil_baterias_dia.html, perfil_baterias_noite.html");

@@ -7,8 +7,12 @@ namespace ProjetoDSS;
 // no estilo do "Plot Profile" do OpenDSS: um trecho por fase de cada linha/transformador.
 public static class GraficoPerfil
 {
-    public static void Gerar(string caminho, Perfil sem, Perfil com, ResultadoDia quebra)
+    // Até 3 cenários (as 3 primeiras cores da paleta são distinguíveis por daltônicos em qualquer par).
+    // baterias: marcadas no eixo de distância, na posição da barra onde foram instaladas.
+    public static void Gerar(string caminho, string subtitulo, Perfil[] perfis, IEnumerable<Bateria>? baterias = null)
     {
+        if (perfis.Length > 3) throw new ArgumentException("No máximo 3 cenários por gráfico.");
+
         object Serie(Perfil p) => new
         {
             nome = p.Nome,
@@ -16,14 +20,19 @@ public static class GraficoPerfil
             trechos = p.Trechos.Select(t => new[] { Math.Round(t.X1, 3), Math.Round(t.Y1, 5), Math.Round(t.X2, 3), Math.Round(t.Y2, 5) }),
         };
 
+        var distancia = perfis[0].Pontos.GroupBy(p => p.Barra).ToDictionary(g => g.Key, g => g.First().DistKm);
         var dados = new
         {
-            hora = com.Hora,
-            fator = quebra.Fator,
-            kwGd = quebra.KwGd,
+            subtitulo,
             limSup = Config.LimiteSuperiorPu,
             limInf = Config.LimiteInferiorPu,
-            series = new[] { Serie(sem), Serie(com) },
+            series = perfis.Select(Serie),
+            baterias = (baterias ?? []).GroupBy(b => b.Barra).Select(g => new
+            {
+                barra = g.Key,
+                x = Math.Round(distancia[g.Key], 3),
+                rotulo = string.Join(" + ", g.Select(b => b.Modelo.Id)),
+            }),
         };
 
         string html = Modelo.Replace("__DADOS__", JsonSerializer.Serialize(dados));
@@ -43,7 +52,7 @@ public static class GraficoPerfil
     --page: #f9f9f7; --surface: #fcfcfb;
     --ink-1: #0b0b0b; --ink-2: #52514e; --muted: #898781;
     --grid: #e1e0d9; --axis: #c3c2b7; --border: rgba(11,11,11,0.10);
-    --s1: #2a78d6; --s2: #eb6834; --limite: #52514e;
+    --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a; --limite: #52514e;
   }
   @media (prefers-color-scheme: dark) {
     :root:not([data-theme="light"]) {
@@ -51,7 +60,7 @@ public static class GraficoPerfil
       --page: #0d0d0d; --surface: #1a1a19;
       --ink-1: #ffffff; --ink-2: #c3c2b7; --muted: #898781;
       --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,0.10);
-      --s1: #3987e5; --s2: #d95926; --limite: #c3c2b7;
+      --s1: #3987e5; --s2: #d95926; --s3: #199e70; --limite: #c3c2b7;
     }
   }
   :root[data-theme="dark"] {
@@ -59,7 +68,7 @@ public static class GraficoPerfil
     --page: #0d0d0d; --surface: #1a1a19;
     --ink-1: #ffffff; --ink-2: #c3c2b7; --muted: #898781;
     --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,0.10);
-    --s1: #3987e5; --s2: #d95926; --limite: #c3c2b7;
+    --s1: #3987e5; --s2: #d95926; --s3: #199e70; --limite: #c3c2b7;
   }
   * { box-sizing: border-box; }
   body { margin: 0; padding: 24px 16px; background: var(--page); color: var(--ink-1);
@@ -109,15 +118,15 @@ public static class GraficoPerfil
 const D = __DADOS__;
 const fmt = (v, d) => v.toLocaleString('pt-BR', { minimumFractionDigits: d, maximumFractionDigits: d });
 const FASE = ['A', 'B', 'C'];
-const COR = ['var(--s1)', 'var(--s2)'];
+const COR = ['var(--s1)', 'var(--s2)', 'var(--s3)'];
 
 document.getElementById('sub').textContent =
-  `Hora crítica ${D.hora}h · ponto de quebra com ${fmt(D.kwGd, 0)} kWp de GD (fator ${fmt(D.fator, 4)}) · ` +
-  `cada linha é uma fase; degraus verticais são reguladores/transformadores`;
+  `${D.subtitulo} · cada linha é uma fase; degraus verticais são reguladores/transformadores`;
 
 document.getElementById('legenda').innerHTML =
   D.series.map((s, i) => `<span><i class="chave" style="background:${COR[i]}"></i>${s.nome}</span>`).join('') +
-  `<span><i class="chave" style="background:var(--limite)"></i>Limites ${fmt(D.limInf, 2)} e ${fmt(D.limSup, 2)} pu</span>`;
+  `<span><i class="chave" style="background:var(--limite)"></i>Limites ${fmt(D.limInf, 2)} e ${fmt(D.limSup, 2)} pu</span>` +
+  (D.baterias.length ? `<span><svg style="width:12px;height:10px" viewBox="0 0 12 10"><path d="M6 0 L12 10 L0 10 Z" fill="var(--ink-2)"/></svg>Bateria instalada</span>` : '');
 
 // ----- escalas -----
 const W = 920, H = 460, M = { l: 56, r: 44, t: 12, b: 44 };
@@ -161,6 +170,13 @@ D.series.forEach((s, i) => {
     svg += `<circle cx="${X(p.x)}" cy="${Y(p.y)}" r="5" fill="${COR[i]}" stroke="var(--surface)" stroke-width="2"/>`;
 });
 
+// ----- baterias: triângulo sobre o eixo x na distância da barra, com rótulo -----
+for (const b of D.baterias) {
+  const bx = X(b.x), by = H - M.b;
+  svg += `<path d="M${bx} ${by - 12} L${bx + 6} ${by - 2} L${bx - 6} ${by - 2} Z" fill="var(--ink-2)"/>`;
+  svg += `<text class="rotulo-limite" x="${bx}" y="${by - 16}" text-anchor="middle">${b.barra} · ${b.rotulo}</text>`;
+}
+
 // ----- camada de hover: um alvo por nó, maior que a marca -----
 const chave = p => p.b + '.' + p.f;
 const porNo = new Map();
@@ -169,18 +185,18 @@ D.series.forEach((s, i) => s.pontos.forEach(p => {
   porNo.get(chave(p)).v[i] = p.y;
 }));
 const nos = [...porNo.values()];
-svg += `<circle id="foco0" r="5" fill="${COR[0]}" stroke="var(--surface)" stroke-width="2" visibility="hidden"/>`;
-svg += `<circle id="foco1" r="5" fill="${COR[1]}" stroke="var(--surface)" stroke-width="2" visibility="hidden"/>`;
+D.series.forEach((s, i) =>
+  svg += `<circle id="foco${i}" r="5" fill="${COR[i]}" stroke="var(--surface)" stroke-width="2" visibility="hidden"/>`);
 svg += `<rect id="area" x="${M.l}" y="${M.t}" width="${W - M.l - M.r}" height="${H - M.t - M.b}" fill="transparent"/>`;
 
 const el = document.getElementById('grafico');
 el.setAttribute('viewBox', `0 0 ${W} ${H}`);
-el.setAttribute('aria-label', `Perfil de tensão por distância, sem GD e com GD, na hora ${D.hora}`);
+el.setAttribute('aria-label', `Perfil de tensão por distância: ${D.series.map(s => s.nome).join(', ')}`);
 el.innerHTML = svg;
 
 const tip = document.getElementById('tip');
 const card = tip.parentElement;
-const focos = [document.getElementById('foco0'), document.getElementById('foco1')];
+const focos = D.series.map((_, i) => document.getElementById('foco' + i));
 
 el.addEventListener('mousemove', ev => {
   const pt = el.createSVGPoint(); pt.x = ev.clientX; pt.y = ev.clientY;
@@ -197,11 +213,9 @@ el.addEventListener('mousemove', ev => {
     focos[i].setAttribute('cx', X(melhor.x)); focos[i].setAttribute('cy', Y(v));
     focos[i].setAttribute('visibility', 'visible');
   });
-  const dv = melhor.v[1] - melhor.v[0];
   tip.innerHTML = `<div class="titulo">Barra ${melhor.b} · fase ${FASE[melhor.f - 1]}</div>` +
     `<div class="linha">Distância<b>${fmt(melhor.x, 2)} km</b></div>` +
-    D.series.map((s, i) => `<div class="linha"><i class="ponto" style="background:${COR[i]}"></i>${s.nome}<b>${fmt(melhor.v[i], 4)} pu</b></div>`).join('') +
-    `<div class="linha">Variação<b>${dv >= 0 ? '+' : ''}${fmt(dv, 4)} pu</b></div>`;
+    D.series.map((s, i) => `<div class="linha"><i class="ponto" style="background:${COR[i]}"></i>${s.nome}<b>${fmt(melhor.v[i], 4)} pu</b></div>`).join('');
   const r = card.getBoundingClientRect();
   let left = ev.clientX - r.left + 14, top = ev.clientY - r.top + 14;
   if (left + tip.offsetWidth > r.width) left = ev.clientX - r.left - tip.offsetWidth - 14;
@@ -214,10 +228,9 @@ el.addEventListener('mouseleave', esconder);
 const linhas = nos.slice().sort((a, b) => a.x - b.x || a.b.localeCompare(b.b) || a.f - b.f);
 const cls = v => (v > D.limSup || v < D.limInf) ? ' class="viola"' : '';
 document.getElementById('tabela').innerHTML =
-  `<tr><th>Barra</th><th>Fase</th><th>Distância (km)</th>${D.series.map(s => `<th>${s.nome} (pu)</th>`).join('')}<th>ΔV (pu)</th></tr>` +
+  `<tr><th>Barra</th><th>Fase</th><th>Distância (km)</th>${D.series.map(s => `<th>${s.nome} (pu)</th>`).join('')}</tr>` +
   linhas.map(n => `<tr><td>${n.b}</td><td>${FASE[n.f - 1]}</td><td>${fmt(n.x, 2)}</td>` +
-    n.v.map(v => `<td${cls(v)}>${fmt(v, 4)}</td>`).join('') +
-    `<td>${(n.v[1] - n.v[0] >= 0 ? '+' : '')}${fmt(n.v[1] - n.v[0], 4)}</td></tr>`).join('');
+    n.v.map(v => `<td${cls(v)}>${fmt(v, 4)}</td>`).join('') + `</tr>`).join('');
 </script>
 </body>
 </html>
