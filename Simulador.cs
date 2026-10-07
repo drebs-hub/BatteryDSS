@@ -1,4 +1,4 @@
-using dss_sharp;
+﻿using dss_sharp;
 
 namespace ProjetoDSS;
 
@@ -6,7 +6,7 @@ public class NaoConvergiuException(string mensagem) : Exception(mensagem);
 
 public class Simulador
 {
-    readonly DSS dss = new();
+    readonly DSS dss = new() { AllowEditor = false };   // "Show" dentro do .dss não abre o bloco de notas
 
     // Todo comando com número deve passar por aqui: o Windows em pt-BR formata 14.376 como "14,376",
     // e o OpenDSS lê a vírgula como separador (kV=14 e "376" vai para outro parâmetro).
@@ -23,6 +23,7 @@ public class Simulador
     public double MontarCircuito(double fator, IReadOnlyList<Bateria>? baterias = null)
     {
         dss.Text.Command = $"Compile \"{Config.CaminhoDss}\"";
+        dss.Text.Command = "Set MaxControlIter=100";   // reguladores em cascata podem precisar de mais que o padrão
         AdicionarMedidor();
         nomesBaterias.Clear();
         if (baterias is { Count: > 0 }) AdicionarBaterias(baterias);
@@ -39,7 +40,7 @@ public class Simulador
                        circ.ActiveCktElement.NumPhases, cargas.kV, cargas.kW));
 
         double totalKw = 0;
-        foreach (var gd in lista)
+        foreach (var gd in lista.Where(c => c.kw > 0))
         {
             double pmpp = gd.kw * fator;
             double kva = pmpp * 1.1;
@@ -49,7 +50,9 @@ public class Simulador
         return totalKw;
     }
 
-    // Storage trifásico em modo "follow": segue a curva do Despacho (negativo = carrega, positivo = descarrega)
+    // Storage trifásico em modo "follow": segue a curva do Despacho (negativo = carrega, positivo = descarrega).
+    // Ligado em delta (3 fios, como o inversor de um BESS): funciona em sistemas aterrados e também em
+    // sistemas a 3 fios isolados (ex.: IEEE 37), onde a estrela aterrada impede a convergência.
     void AdicionarBaterias(IReadOnlyList<Bateria> baterias)
     {
         if (Despacho is null) throw new InvalidOperationException("Defina Simulador.Despacho antes de simular baterias.");
@@ -71,7 +74,7 @@ public class Simulador
             circ.SetActiveBus(barra);
             double kvLL = circ.ActiveBus.kVBase * Math.Sqrt(3);
             string nome = $"BAT{i + 1}_{barra}";
-            Cmd($"New Storage.{nome} phases=3 bus1={barra} kV={kvLL:F3} kWrated={m.KW} kWhrated={m.KWh} kva={m.KW} %reserve={Config.ReservaPct} %stored={socInicial[m.Id]:F3} %EffCharge={Config.EficienciaPct} %EffDischarge={Config.EficienciaPct} %IdlingkW=0 dispmode=follow daily=Despacho_{m.Id}");
+            Cmd($"New Storage.{nome} phases=3 conn=delta bus1={barra} kV={kvLL:F3} kWrated={m.KW} kWhrated={m.KWh} kva={m.KW} %reserve={Config.ReservaPct} %stored={socInicial[m.Id]:F3} %EffCharge={Config.EficienciaPct} %EffDischarge={Config.EficienciaPct} %IdlingkW=0 dispmode=follow daily=Despacho_{m.Id}");
             nomesBaterias.Add(nome);
         }
     }
@@ -79,7 +82,7 @@ public class Simulador
     // Barras onde dá para instalar um BESS trifásico: têm as 3 fases e não são a referência da fonte
     public List<string> BarrasCandidatas()
     {
-        MontarCircuito(0);
+        MontarEResolverEstatico();
         var circ = dss.ActiveCircuit;
         var candidatas = new List<string>();
         foreach (string barra in circ.AllBusNames)
@@ -93,11 +96,89 @@ public class Simulador
         return candidatas;
     }
 
+    // Barras com tensão imposta pelo próprio .dss, que não fazem sentido no critério de violação:
+    // a barra de cada fonte e, se a fonte alimenta um transformador de subestação (não regulador),
+    // o secundário dele.
+    public string[] DetectarBarrasReferencia()
+    {
+        MontarCircuito(0);
+        var circ = dss.ActiveCircuit;
+
+        var fontes = new HashSet<string>();
+        for (int i = circ.Vsources.First; i != 0; i = circ.Vsources.Next)
+            fontes.Add(NomeBarra(circ.ActiveCktElement.BusNames[0]));
+
+        var reguladores = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = circ.RegControls.First; i != 0; i = circ.RegControls.Next)
+            reguladores.Add(circ.RegControls.Transformer);
+
+        var referencia = new HashSet<string>(fontes);
+        for (int i = circ.Transformers.First; i != 0; i = circ.Transformers.Next)
+        {
+            if (reguladores.Contains(circ.Transformers.Name)) continue;
+            var barras = circ.ActiveCktElement.BusNames.Select(NomeBarra).ToArray();
+            if (barras.Any(fontes.Contains))
+                referencia.UnionWith(barras);
+        }
+        return referencia.ToArray();
+    }
+
+    // O OpenDSS só monta a lista de barras na primeira solução (ou no CalcVoltageBases),
+    // então qualquer inspeção de barras precisa de um Solve estático antes
+    void MontarEResolverEstatico()
+    {
+        MontarCircuito(0);
+        dss.Text.Command = "Set Mode=Snap";
+        dss.Text.Command = "Solve";
+    }
+
+    // Barras de saída de reguladores (enrolamento controlado de cada RegControl), com o nome do controle
+    public Dictionary<string, string> BarrasReguladas()
+    {
+        MontarCircuito(0);
+        var circ = dss.ActiveCircuit;
+        var controles = new List<(string nome, string trafo, int enrolamento)>();
+        for (int i = circ.RegControls.First; i != 0; i = circ.RegControls.Next)
+            controles.Add((circ.RegControls.Name, circ.RegControls.Transformer, circ.RegControls.Winding));
+
+        var reguladas = new Dictionary<string, string>();
+        foreach (var (nome, trafo, enrolamento) in controles)
+        {
+            circ.SetActiveElement($"Transformer.{trafo}");
+            var barras = circ.ActiveCktElement.BusNames;
+            if (enrolamento >= 1 && enrolamento <= barras.Length)
+                reguladas.TryAdd(NomeBarra(barras[enrolamento - 1]), nome);
+        }
+        return reguladas;
+    }
+
+    // Verificações de sanidade do circuito (devolve a lista de problemas encontrados)
+    public List<string> Diagnosticar()
+    {
+        MontarEResolverEstatico();
+        var circ = dss.ActiveCircuit;
+        var problemas = new List<string>();
+        if (circ.Loads.Count == 0) problemas.Add("O circuito não tem cargas (Load): não há onde instalar a GD.");
+        // O OpenDSS tem uma lista padrão de VoltageBases, então o teste é se cada barra recebeu uma base
+        var semBase = new List<string>();
+        foreach (string barra in circ.AllBusNames)
+        {
+            circ.SetActiveBus(barra);
+            if (circ.ActiveBus.kVBase <= 0) semBase.Add(barra);
+        }
+        if (semBase.Count > 0)
+            problemas.Add($"{semBase.Count} barra(s) sem tensão de base (ex.: {string.Join(", ", semBase.Take(5))}). " +
+                          "Inclua no .dss \"Set VoltageBases=[...]\" com as tensões do circuito e \"CalcVoltageBases\".");
+        return problemas;
+    }
+
     // EnergyMeter no primeiro elemento ligado à fonte: sem ele o OpenDSS não calcula
     // a distância de cada barra até a subestação (usada no gráfico de perfil).
+    // Se o .dss já tem medidores, as distâncias já existem e nada é criado.
     void AdicionarMedidor()
     {
         var circ = dss.ActiveCircuit;
+        if (circ.Meters.Count > 0) return;
         _ = circ.Vsources.First;   // ativa a fonte como elemento corrente
         string barraFonte = NomeBarra(circ.ActiveCktElement.BusNames[0]);
 
@@ -132,14 +213,19 @@ public class Simulador
 
         for (int passo = 1; passo <= pararNaHora; passo++)
         {
-            dss.Text.Command = "Solve";
+            // Erros de controle (ex.: "Max Control Iterations Exceeded") também contam como não convergência
+            try { dss.Text.Command = "Solve"; }
+            catch (Exception e) when (e is not NaoConvergiuException)
+            {
+                throw new NaoConvergiuException($"{e.Message} (fator={fator:F4}, hora={passo})");
+            }
             if (!circ.Solution.Converged)
                 throw new NaoConvergiuException($"Não convergiu (fator={fator:F4}, hora={passo})");
 
             int hora = circ.Solution.Hour;
             string[] nos = circ.AllNodeNames;
             double[] pu = circ.AllBusVmagPu;
-            double vMaxHora = double.MinValue, vMinHora = double.MaxValue;
+            double vMaxHora = double.MinValue, vMinHora = double.MaxValue, excessoHora = double.MinValue;
 
             for (int k = 0; k < nos.Length; k++)
             {
@@ -149,6 +235,7 @@ public class Simulador
 
                 if (Config.BarrasIgnoradas.Contains(barra)) continue;
 
+                excessoHora = Math.Max(excessoHora, pu[k] - Config.LimiteSuperior(barra));
                 vMaxHora = Math.Max(vMaxHora, pu[k]);
                 vMinHora = Math.Min(vMinHora, pu[k]);
                 if (pu[k] > vMax) { vMax = pu[k]; noMax = nos[k]; horaMax = hora; }
@@ -172,7 +259,7 @@ public class Simulador
                 double[] s = circ.ActiveCktElement.Powers;
                 for (int k = 0; k < s.Length; k += 2) pBat -= s[k];
             }
-            horas.Add(new ResultadoHora(hora, vMaxHora, vMinHora, pSub, pGd, perdas, pBat));
+            horas.Add(new ResultadoHora(hora, vMaxHora, vMinHora, pSub, pGd, perdas, pBat, excessoHora));
         }
         return new ResultadoDia(fator, kwGd, vMax, noMax, horaMax, vMin, noMin, horaMin, vMaxBarra, vMinBarra, horas)
         {
@@ -181,13 +268,13 @@ public class Simulador
     }
 
     // Busca binária entre o último fator sem violação e o primeiro com violação,
-    // até a diferença de GD instalada ficar abaixo de Config.ToleranciaKw.
+    // até a diferença de fator ficar abaixo de Config.ToleranciaFator.
     // Obs.: supõe Vmax crescente com a GD; os taps dos reguladores podem quebrar isso localmente.
     public (ResultadoDia ok, ResultadoDia violou, List<ResultadoDia> testados) RefinarPontoDeQuebra(
         ResultadoDia ok, ResultadoDia violou)
     {
         var testados = new List<ResultadoDia>();
-        while (violou.KwGd - ok.KwGd > Config.ToleranciaKw)
+        while (violou.Fator - ok.Fator > Config.ToleranciaFator)
         {
             var r = SimularDia((ok.Fator + violou.Fator) / 2);
             testados.Add(r);

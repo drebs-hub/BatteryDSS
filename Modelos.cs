@@ -1,7 +1,9 @@
 namespace ProjetoDSS;
 
 // PBatKw: potência somada das baterias (positivo = descarregando, negativo = carregando)
-public record ResultadoHora(int Hora, double VMax, double VMin, double PSubKw, double PGdKw, double PerdasKw, double PBatKw);
+// ExcessoSup: maior (V - limite superior da barra) na hora; > 0 significa sobretensão
+public record ResultadoHora(int Hora, double VMax, double VMin, double PSubKw, double PGdKw, double PerdasKw, double PBatKw,
+                            double ExcessoSup);
 
 public record ResultadoDia(double Fator, double KwGd, double VMax, string NoVMax, int HoraVMax,
                            double VMin, string NoVMin, int HoraVMin,
@@ -10,7 +12,8 @@ public record ResultadoDia(double Fator, double KwGd, double VMax, string NoVMax
 {
     public IReadOnlyList<Bateria> Baterias { get; init; } = [];
 
-    public bool Violou => VMax > Config.LimiteSuperiorPu;
+    public double ExcessoSup => Horas.Max(h => h.ExcessoSup);
+    public bool Violou => ExcessoSup > 0;
     public double CustoBaterias => Baterias.Sum(b => b.Modelo.Custo);
 
     // Passo de 1 h: kW somados hora a hora = kWh
@@ -36,17 +39,37 @@ public record ModeloBateria(string Id, double KW, double KWh, double Custo)
 
 public record Bateria(string Barra, ModeloBateria Modelo);
 
-// Janelas de operação das baterias, iguais para todas: carrega nas horas de sobretensão
-// e devolve a energia nas horas de subtensão (ou, se não houver, nas horas sem GD).
-public record Despacho(int[] HorasCarga, int[] HorasDescarga)
+// Janelas de operação das baterias, iguais para todas. Carga e descarga têm horas PRIORITÁRIAS
+// (onde está o problema) e horas EXTRAS (só recebem o que sobrar de energia):
+// - carga prioritária: horas de sobretensão; extra: demais horas de sol;
+// - descarga prioritária: horas de subtensão; extra: demais horas sem GD. Descarregar só nas horas
+//   exatas de subtensão não basta: a descarga mexe nos taps dos reguladores e a subtensão "pula" de hora.
+public record Despacho(int[] HorasCarga, int[] HorasCargaExtra, int[] HorasDescarga, int[] HorasDescargaExtra)
 {
     public static Despacho APartirDe(ResultadoDia r)
     {
-        var carga = r.Horas.Where(h => h.VMax > Config.LimiteSuperiorPu).Select(h => h.Hora).ToArray();
-        var descarga = r.Horas.Where(h => h.VMin < Config.LimiteInferiorPu && !carga.Contains(h.Hora)).Select(h => h.Hora).ToArray();
-        if (descarga.Length == 0)
-            descarga = r.Horas.Where(h => h.PGdKw < 1e-3).Select(h => h.Hora).ToArray();
-        return new Despacho(carga, descarga);
+        var carga = r.Horas.Where(h => h.ExcessoSup > 0).Select(h => h.Hora).ToArray();
+        var descarga = r.Horas.Where(h => h.VMin < Config.LimiteInferiorPu && !carga.Contains(h.Hora))
+                              .Select(h => h.Hora).ToArray();
+        var descargaExtra = r.Horas.Where(h => h.PGdKw < 1e-3 && !carga.Contains(h.Hora) && !descarga.Contains(h.Hora))
+                                   .Select(h => h.Hora).ToArray();
+        var cargaExtra = r.Horas.Where(h => h.PGdKw >= 1e-3 && !carga.Contains(h.Hora) && !descarga.Contains(h.Hora))
+                                .Select(h => h.Hora).ToArray();
+        return new Despacho(carga, cargaExtra, descarga, descargaExtra);
+    }
+
+    // Distribui energia (kWh) por igual nas horas prioritárias, até a potência nominal,
+    // e o que sobrar por igual nas horas extras. Devolve a energia que não coube.
+    static double Distribuir(double[] mult, double energiaKwh, double kw, int[] prioritarias, int[] extras, int sinal)
+    {
+        foreach (var horas in new[] { prioritarias, extras })
+        {
+            if (horas.Length == 0 || energiaKwh <= 0) continue;
+            double p = Math.Min(1, energiaKwh / (horas.Length * kw));
+            foreach (int h in horas) mult[h - 1] = sinal * p;
+            energiaKwh -= p * horas.Length * kw;
+        }
+        return energiaKwh;
     }
 
     // Curva "follow" do Storage (fração de kWrated por hora; negativo = carga) e SOC inicial (%).
@@ -55,20 +78,21 @@ public record Despacho(int[] HorasCarga, int[] HorasDescarga)
     public (double[] Mult, double SocInicialPct) Curva(ModeloBateria m)
     {
         double reserva = Config.ReservaPct / 100, ef = Config.EficienciaPct / 100;
-        double util = (1 - reserva) * m.KWh;
-        int nC = HorasCarga.Length, nD = HorasDescarga.Length;
-
-        // 0,999: folga para o OpenDSS não bater no SOC máximo e cortar a carga na última hora
-        double c = Math.Min(1, util / (ef * nC * m.KW)) * 0.999;
-        double armazenado = c * m.KW * nC * ef;
-        double d = nD > 0 ? armazenado * ef / (nD * m.KW) : 0;
-
         var mult = new double[24];
-        foreach (int h in HorasCarga) mult[h - 1] = -c;
-        foreach (int h in HorasDescarga) mult[h - 1] = d;
 
-        int nAntes = HorasDescarga.Count(h => h < HorasCarga.Min());
-        double soc0 = 100 * (reserva * m.KWh + (nD > 0 ? armazenado * nAntes / nD : 0)) / m.KWh;
+        // Energia que pode entrar pela rede até encher (0,999: folga para o OpenDSS não bater no
+        // SOC máximo e cortar a carga antes da hora)
+        double capacidadeRede = 0.999 * (1 - reserva) * m.KWh / ef;
+        double naoCoube = Distribuir(mult, capacidadeRede, m.KW, HorasCarga, HorasCargaExtra, -1);
+        double armazenado = (capacidadeRede - naoCoube) * ef;
+
+        // Toda a energia armazenada volta para a rede (descontada a eficiência de descarga)
+        Distribuir(mult, armazenado * ef, m.KW, HorasDescarga, HorasDescargaExtra, +1);
+
+        // SOC inicial = reserva + o que a bateria entrega antes da primeira hora de carga
+        int primeiraCarga = Enumerable.Range(1, 24).First(h => mult[h - 1] < 0);
+        double antesDaCarga = Enumerable.Range(1, primeiraCarga - 1).Sum(h => Math.Max(0, mult[h - 1])) * m.KW / ef;
+        double soc0 = 100 * (reserva * m.KWh + antesDaCarga) / m.KWh;
         return (mult, soc0);
     }
 }

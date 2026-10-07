@@ -19,6 +19,7 @@ public class OtimizadorBaterias
     readonly ModeloBateria[] catalogo = Config.Catalogo.OrderBy(m => m.Custo).ToArray();
 
     public int Avaliacoes { get; private set; }
+    public IReadOnlyList<string> Candidatas => candidatas;
 
     public OtimizadorBaterias(Simulador sim, double fator)
     {
@@ -158,13 +159,13 @@ public class OtimizadorBaterias
     }
 
     static bool Viavel(ResultadoDia? r, double limInfAlvo) =>
-        r is not null && r.VMax <= Config.LimiteSuperiorPu && r.VMin >= limInfAlvo - 1e-6;
+        r is not null && !r.Violou && r.VMin >= limInfAlvo - 1e-6;
 
     // Soma, hora a hora, do quanto a tensão passou dos limites (0 = viável)
     static double Excesso(ResultadoDia? r, double limInfAlvo) =>
         r is null ? double.PositiveInfinity
-                  : r.Horas.Sum(h => Math.Max(0, h.VMax - Config.LimiteSuperiorPu) + Math.Max(0, limInfAlvo - h.VMin));
+                  : r.Horas.Sum(h => Math.Max(0, h.ExcessoSup) + Math.Max(0, limInfAlvo - h.VMin));
 
     static double Folga(ResultadoDia r, double limInfAlvo) =>
-        Math.Min(Config.LimiteSuperiorPu - r.VMax, r.VMin - limInfAlvo);
+        Math.Min(-r.ExcessoSup, r.VMin - limInfAlvo);
 }

@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.Text;
 
 namespace ProjetoDSS;
@@ -17,8 +17,8 @@ public static class Relatorios
                 File.Delete(arq);
     }
 
-    static string Status(double vmax, double vmin) =>
-        vmax > Config.LimiteSuperiorPu ? "SOBRETENSÃO" : vmin < Config.LimiteInferiorPu ? "SUBTENSÃO" : "ok";
+    static string Status(string barra, double vmax, double vmin) =>
+        vmax > Config.LimiteSuperior(barra) ? "SOBRETENSÃO" : vmin < Config.LimiteInferiorPu ? "SUBTENSÃO" : "ok";
 
     public static void Imprimir(string titulo, ResultadoDia r)
     {
@@ -71,7 +71,7 @@ public static class Relatorios
 
     static int ContarBarras(ResultadoDia r, bool sobre) =>
         r.VMaxBarra.Keys.Where(b => !Config.BarrasIgnoradas.Contains(b))
-                        .Count(b => sobre ? r.VMaxBarra[b] > Config.LimiteSuperiorPu : r.VMinBarra[b] < Config.LimiteInferiorPu);
+                        .Count(b => sobre ? r.VMaxBarra[b] > Config.LimiteSuperior(b) : r.VMinBarra[b] < Config.LimiteInferiorPu);
 
     // Perfil ao longo do dia, cenário "antes" x "depois" (Vmax, Vmin, subestação, GD e baterias)
     public static void CompararHoras(string titulo, string arquivo, (string nome, ResultadoDia r) antes, (string nome, ResultadoDia r) depois)
@@ -88,7 +88,7 @@ public static class Relatorios
         {
             var a = ra.Horas[i];
             var d = rd.Horas[i];
-            string alerta = (d.VMax > Config.LimiteSuperiorPu ? "  <-- sobretensão" : "") + (d.VMin < Config.LimiteInferiorPu ? "  <-- subtensão" : "");
+            string alerta = (d.ExcessoSup > 0 ? "  <-- sobretensão" : "") + (d.VMin < Config.LimiteInferiorPu ? "  <-- subtensão" : "");
             Console.WriteLine($"{a.Hora,4} | {a.VMax,7:F4} {d.VMax,7:F4} | {a.VMin,7:F4} {d.VMin,7:F4} | {a.PSubKw,8:F1} {d.PSubKw,8:F1} | {d.PGdKw,7:F1} {d.PBatKw,8:F1} | {a.PerdasKw,8:F1} {d.PerdasKw,8:F1}{alerta}");
             csv.AppendLine(string.Join(";", a.Hora,
                 a.VMax.ToString("F4", br), d.VMax.ToString("F4", br),
@@ -133,8 +133,8 @@ public static class Relatorios
         {
             bool ignorada = Config.BarrasIgnoradas.Contains(barra);
             double dv = com.VMaxBarra[barra] - sem.VMaxBarra[barra];
-            string stSem = ignorada ? "referência" : Status(sem.VMaxBarra[barra], sem.VMinBarra[barra]);
-            string stCom = ignorada ? "referência" : Status(com.VMaxBarra[barra], com.VMinBarra[barra]);
+            string stSem = ignorada ? "referência" : Status(barra, sem.VMaxBarra[barra], sem.VMinBarra[barra]);
+            string stCom = ignorada ? "referência" : Status(barra, com.VMaxBarra[barra], com.VMinBarra[barra]);
 
             Console.WriteLine($"{barra,-10} {sem.VMaxBarra[barra],8:F4} {hc.VMaxBarra[barra],8:F4} {com.VMaxBarra[barra],9:F4} {dv,8:+0.0000;-0.0000}  {stCom}");
             csv.AppendLine(string.Join(";", barra,
