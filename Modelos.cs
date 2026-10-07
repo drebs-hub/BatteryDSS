@@ -1,9 +1,11 @@
 namespace ProjetoDSS;
 
 // PBatKw: potência somada das baterias (positivo = descarregando, negativo = carregando)
-// ExcessoSup: maior (V - limite superior da barra) na hora; > 0 significa sobretensão
+// ExcessoSup/ExcessoInf: pior violação da hora em pu (> 0 = há sobretensão/subtensão), no pior nó
+// SomaExcSup/SomaExcInf: violação somada em TODOS os nós; mede o tamanho do problema na rede inteira,
+// então uma bateria que resolve uma região conta como melhoria mesmo que o pior nó esteja em outra
 public record ResultadoHora(int Hora, double VMax, double VMin, double PSubKw, double PGdKw, double PerdasKw, double PBatKw,
-                            double ExcessoSup);
+                            double ExcessoSup, double ExcessoInf, double SomaExcSup, double SomaExcInf);
 
 public record ResultadoDia(double Fator, double KwGd, double VMax, string NoVMax, int HoraVMax,
                            double VMin, string NoVMin, int HoraVMin,
@@ -13,7 +15,9 @@ public record ResultadoDia(double Fator, double KwGd, double VMax, string NoVMax
     public IReadOnlyList<Bateria> Baterias { get; init; } = [];
 
     public double ExcessoSup => Horas.Max(h => h.ExcessoSup);
-    public bool Violou => ExcessoSup > 0;
+    public double ExcessoInf => Horas.Max(h => h.ExcessoInf);
+    public bool Violou => ExcessoSup > 0;          // sobretensão (critério da varredura de GD)
+    public bool TemSubtensao => ExcessoInf > 0;
     public double CustoBaterias => Baterias.Sum(b => b.Modelo.Custo);
 
     // Passo de 1 h: kW somados hora a hora = kWh
@@ -32,8 +36,12 @@ public record Perfil(string Nome, int Hora, List<PontoPerfil> Pontos, List<Trech
 
 // ---------- Baterias ----------
 
-public record ModeloBateria(string Id, double KW, double KWh, double Custo)
+// KVA: potência aparente do inversor (0 = igual ao kW). Acima do kW sobra capacidade para reativo
+// mesmo com a bateria em potência ativa máxima.
+public record ModeloBateria(string Id, double KW, double KWh, double Custo, double KVA = 0)
 {
+    public double KvaInversor => KVA > 0 ? KVA : KW;
+
     public override string ToString() => $"{Id} ({KW:F0} kW / {KWh:F0} kWh)";
 }
 
@@ -49,7 +57,7 @@ public record Despacho(int[] HorasCarga, int[] HorasCargaExtra, int[] HorasDesca
     public static Despacho APartirDe(ResultadoDia r)
     {
         var carga = r.Horas.Where(h => h.ExcessoSup > 0).Select(h => h.Hora).ToArray();
-        var descarga = r.Horas.Where(h => h.VMin < Config.LimiteInferiorPu && !carga.Contains(h.Hora))
+        var descarga = r.Horas.Where(h => h.ExcessoInf > 0 && !carga.Contains(h.Hora))
                               .Select(h => h.Hora).ToArray();
         var descargaExtra = r.Horas.Where(h => h.PGdKw < 1e-3 && !carga.Contains(h.Hora) && !descarga.Contains(h.Hora))
                                    .Select(h => h.Hora).ToArray();

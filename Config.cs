@@ -9,8 +9,20 @@ public static class Config
     public static string CaminhoDss { get; set; } = "";
     public static string PastaSaida { get; set; } = "";
 
-    public static double LimiteSuperiorPu { get; set; } = 1.05;   // PRODIST (MT): faixa adequada 0,93 a 1,05 pu
-    public static double LimiteInferiorPu { get; set; } = 0.93;
+    // PRODIST Módulo 8, faixa adequada: 0,93–1,05 pu na média tensão (1 kV < V < 69 kV) e
+    // ~0,92–1,05 pu na baixa tensão (ex.: 220/127 V -> 202–231 V). O limite inferior é escolhido
+    // pela tensão de base de cada barra, a menos que --vmin force um valor único.
+    public static double LimiteSuperiorPu { get; set; } = 1.05;
+    public static double LimiteInferiorPu { get; set; } = 0.93;     // MT
+    public static double LimiteInferiorBtPu { get; set; } = 0.92;   // BT
+    public static bool VminUsuario { get; set; }
+
+    // Tensão de base fase-fase (kV) de cada barra, preenchida pelo Simulador ao carregar o circuito
+    public static Dictionary<string, double> KvBaseLL { get; } = new();
+
+    public static double LimiteInferior(string barra) =>
+        !VminUsuario && KvBaseLL.TryGetValue(barra, out double kv) && kv > 0 && kv < 1.0
+            ? LimiteInferiorBtPu : LimiteInferiorPu;
 
     // Penetração de GD: fator x kW de cada carga (relativo ao tamanho do circuito, então vale para qualquer .dss)
     public static double PassoFator { get; set; } = 0.05;         // varredura grossa: +5% do kW de cada carga
@@ -26,13 +38,17 @@ public static class Config
     // do caso base (a GD "quebra" o sistema se criar violação nova ou piorar uma existente).
     public static Dictionary<string, double> LimiteSuperiorBase { get; } = new();
 
+    // Folga numérica do "não pode piorar": sem ela, 0,0001 pu de diferença (ruído de tap/LDC)
+    // já contaria como quebra
+    public static double ToleranciaPioraPu { get; set; } = 0.001;
+
     public static double LimiteSuperior(string barra) =>
         Math.Max(LimiteSuperiorPu, LimiteSuperiorBase.GetValueOrDefault(barra, 0));
 
     // ---------- Etapa 3: baterias ----------
 
-    // Catálogo padrão (BESS trifásico, fp=1). VALORES ILUSTRATIVOS (~R$ 2.300–2.800/kWh instalado):
-    // use --catalogo para carregar cotações reais de um CSV (veja catalogo_baterias.csv).
+    // Catálogo padrão (BESS trifásico; kVA do inversor = kW). VALORES ILUSTRATIVOS (~R$ 2.300–2.800/kWh
+    // instalado): use --catalogo para carregar cotações reais de um CSV (veja catalogo_baterias.csv).
     public static ModeloBateria[] Catalogo { get; set; } =
     [
         new("BESS-50",    50,   100,   280_000),
@@ -44,7 +60,20 @@ public static class Config
 
     public const double ReservaPct = 20;        // SOC mínimo
     public const double EficienciaPct = 90;     // eficiência de carga e de descarga (cada uma)
-    public static int MaxBaterias { get; set; } = 8;
+
+    // ---------- Otimizador ----------
+    // Critério: 1º menor CUSTO total, 2º menor NÚMERO de baterias. Não há limite de baterias por
+    // padrão: a construção para quando nenhuma bateria reduz mais a violação, e a busca para no
+    // limite de tempo ou ao fim das iterações.
+    public static int MaxBaterias { get; set; } = 0;              // 0 = sem limite
+    public static int CandidatasPorPasso { get; set; } = 30;      // barras avaliadas por passo (após a triagem)
+    public static int IteracoesLns { get; set; } = 15;            // reconstruções parciais (fuga de ótimo local)
+    public static double TempoMaxMin { get; set; } = 15;          // limite de tempo da otimização
+    public static int Semente { get; set; } = 1;                  // semente aleatória (resultado reproduzível)
+
+    // Inversor da bateria com controle volt-var (IEEE 1547): injeta reativo com tensão baixa e
+    // absorve com tensão alta, sem gastar energia armazenada. A potência ativa tem prioridade.
+    public static bool VoltVar { get; set; } = true;
 
     // Multiplica a GD do ponto de quebra antes de alocar baterias (1.0 = exatamente no ponto de quebra).
     public static double MultiplicadorGdEtapa3 { get; set; } = 1.0;
@@ -63,13 +92,22 @@ public static class Config
         Opções:
           --saida <pasta>          pasta dos resultados (padrão: saida\<nome do arquivo>)
           --vmax <pu>              limite superior de tensão (padrão 1,05)
-          --vmin <pu>              limite inferior de tensão (padrão 0,93)
+          --vmin <pu>              limite inferior único (padrão PRODIST: 0,93 em MT e 0,92 em BT)
+          --folga <pu>             folga do "a GD não pode piorar" para barras que já violam sem GD
+                                   (padrão 0,001 pu)
           --passo <fator>          incremento da GD na varredura, fração do kW das cargas (padrão 0,05)
           --ignorar <b1,b2,...>    barras fora do critério de violação (padrão: detecção automática
                                    da fonte e do secundário da subestação; "nenhuma" para não ignorar)
-          --catalogo <arquivo.csv> catálogo de baterias: colunas Id;kW;kWh;Custo (padrão: interno)
-          --max-baterias <n>       limite de baterias do otimizador (padrão 8)
+          --catalogo <arquivo.csv> catálogo de baterias: colunas Id;kW;kWh;Custo[;kVA] (padrão: interno)
           --multiplicador <x>      GD da etapa 3 = x vezes a GD do ponto de quebra (padrão 1,0)
+
+        Otimizador (1º menor custo, 2º menos baterias):
+          --tempo-max <min>        limite de tempo da otimização (padrão 15)
+          --candidatas <n>         barras avaliadas a cada passo, escolhidas pela triagem (padrão 30)
+          --iteracoes <n>          reconstruções parciais para escapar de ótimos locais (padrão 15)
+          --max-baterias <n>       limite de baterias (padrão 0 = sem limite)
+          --semente <n>            semente aleatória (padrão 1)
+          --sem-voltvar            inversor da bateria sem controle de reativo (só potência ativa)
           --ajuda                  mostra esta ajuda
         """;
 
@@ -91,7 +129,13 @@ public static class Config
                         return false;
                     case "--saida": PastaSaida = Path.GetFullPath(Valor()); break;
                     case "--vmax": LimiteSuperiorPu = Numero(Valor(), a); break;
-                    case "--vmin": LimiteInferiorPu = Numero(Valor(), a); break;
+                    case "--vmin": LimiteInferiorPu = LimiteInferiorBtPu = Numero(Valor(), a); VminUsuario = true; break;
+                    case "--folga": ToleranciaPioraPu = Numero(Valor(), a); break;
+                    case "--tempo-max": TempoMaxMin = Numero(Valor(), a); break;
+                    case "--candidatas": CandidatasPorPasso = (int)Numero(Valor(), a); break;
+                    case "--iteracoes": IteracoesLns = (int)Numero(Valor(), a); break;
+                    case "--semente": Semente = (int)Numero(Valor(), a); break;
+                    case "--sem-voltvar": VoltVar = false; break;
                     case "--passo": PassoFator = Numero(Valor(), a); break;
                     case "--max-baterias": MaxBaterias = (int)Numero(Valor(), a); break;
                     case "--multiplicador": MultiplicadorGdEtapa3 = Numero(Valor(), a); break;
@@ -122,6 +166,7 @@ public static class Config
             if (!File.Exists(CaminhoDss)) throw new ArgumentException($"Arquivo não encontrado: {CaminhoDss}");
             if (LimiteInferiorPu >= LimiteSuperiorPu) throw new ArgumentException("--vmin deve ser menor que --vmax.");
             if (PassoFator <= 0) throw new ArgumentException("--passo deve ser positivo.");
+            if (ToleranciaPioraPu < 0) throw new ArgumentException("--folga não pode ser negativa.");
             if (MultiplicadorGdEtapa3 < 1) throw new ArgumentException("--multiplicador deve ser >= 1.");
 
             if (PastaSaida == "")
@@ -148,7 +193,8 @@ public static class Config
         {
             var c = l.Split(l.Contains(';') ? ';' : ',').Select(x => x.Trim()).ToArray();
             if (c.Length < 4) throw new FormatException($"Linha do catálogo com menos de 4 colunas: {l}");
-            return new ModeloBateria(c[0], Numero(c[1], "kW"), Numero(c[2], "kWh"), Numero(c[3], "Custo"));
+            double kva = c.Length >= 5 && c[4] != "" ? Numero(c[4], "kVA") : 0;
+            return new ModeloBateria(c[0], Numero(c[1], "kW"), Numero(c[2], "kWh"), Numero(c[3], "Custo"), kva);
         }).ToArray();
         if (modelos.Length == 0) throw new FormatException($"Catálogo vazio: {caminho}");
         return modelos;

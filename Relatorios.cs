@@ -18,7 +18,7 @@ public static class Relatorios
     }
 
     static string Status(string barra, double vmax, double vmin) =>
-        vmax > Config.LimiteSuperior(barra) ? "SOBRETENSÃO" : vmin < Config.LimiteInferiorPu ? "SUBTENSÃO" : "ok";
+        vmax > Config.LimiteSuperior(barra) ? "SOBRETENSÃO" : vmin < Config.LimiteInferior(barra) ? "SUBTENSÃO" : "ok";
 
     public static void Imprimir(string titulo, ResultadoDia r)
     {
@@ -27,7 +27,7 @@ public static class Relatorios
         Console.WriteLine($"Vmax: {r.VMax:F4} pu em {r.NoVMax} às {r.HoraVMax}h" +
                           (r.Violou ? "  <-- ACIMA DO LIMITE" : ""));
         Console.WriteLine($"Vmin: {r.VMin:F4} pu em {r.NoVMin} às {r.HoraVMin}h" +
-                          (r.VMin < Config.LimiteInferiorPu ? "  <-- ABAIXO DO LIMITE" : ""));
+                          (r.TemSubtensao ? "  <-- ABAIXO DO LIMITE" : ""));
     }
 
     public static void ImprimirIteracao(ResultadoDia r) =>
@@ -71,7 +71,7 @@ public static class Relatorios
 
     static int ContarBarras(ResultadoDia r, bool sobre) =>
         r.VMaxBarra.Keys.Where(b => !Config.BarrasIgnoradas.Contains(b))
-                        .Count(b => sobre ? r.VMaxBarra[b] > Config.LimiteSuperior(b) : r.VMinBarra[b] < Config.LimiteInferiorPu);
+                        .Count(b => sobre ? r.VMaxBarra[b] > Config.LimiteSuperior(b) : r.VMinBarra[b] < Config.LimiteInferior(b));
 
     // Perfil ao longo do dia, cenário "antes" x "depois" (Vmax, Vmin, subestação, GD e baterias)
     public static void CompararHoras(string titulo, string arquivo, (string nome, ResultadoDia r) antes, (string nome, ResultadoDia r) depois)
@@ -88,7 +88,7 @@ public static class Relatorios
         {
             var a = ra.Horas[i];
             var d = rd.Horas[i];
-            string alerta = (d.ExcessoSup > 0 ? "  <-- sobretensão" : "") + (d.VMin < Config.LimiteInferiorPu ? "  <-- subtensão" : "");
+            string alerta = (d.ExcessoSup > 0 ? "  <-- sobretensão" : "") + (d.ExcessoInf > 0 ? "  <-- subtensão" : "");
             Console.WriteLine($"{a.Hora,4} | {a.VMax,7:F4} {d.VMax,7:F4} | {a.VMin,7:F4} {d.VMin,7:F4} | {a.PSubKw,8:F1} {d.PSubKw,8:F1} | {d.PGdKw,7:F1} {d.PBatKw,8:F1} | {a.PerdasKw,8:F1} {d.PerdasKw,8:F1}{alerta}");
             csv.AppendLine(string.Join(";", a.Hora,
                 a.VMax.ToString("F4", br), d.VMax.ToString("F4", br),
@@ -106,7 +106,7 @@ public static class Relatorios
         foreach (var s in solucoes)
         {
             Console.WriteLine($"\n===== SOLUÇÃO: {s.Nome} =====");
-            Console.WriteLine(s.Viavel ? "Status: RESOLVIDO" : $"Status: NÃO RESOLVIDO com até {Config.MaxBaterias} baterias do catálogo");
+            Console.WriteLine(s.Viavel ? "Status: RESOLVIDO" : "Status: NÃO RESOLVIDO com o catálogo (abaixo, a melhor tentativa encontrada)");
             Console.WriteLine($"{"Barra",-8} {"Modelo",-10} {"kW",7} {"kWh",7} {"Custo (R$)",14}");
             foreach (var b in s.Baterias)
             {

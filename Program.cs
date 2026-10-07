@@ -4,7 +4,10 @@ if (!Config.CarregarArgumentos(args)) return 1;
 
 Console.WriteLine($"Circuito: {Config.CaminhoDss}");
 Console.WriteLine($"Saída:    {Config.PastaSaida}");
-Console.WriteLine($"Limites:  {Config.LimiteInferiorPu:F3} a {Config.LimiteSuperiorPu:F3} pu");
+Console.WriteLine(Config.VminUsuario
+    ? $"Limites:  {Config.LimiteInferiorPu:F3} a {Config.LimiteSuperiorPu:F3} pu"
+    : $"Limites:  {Config.LimiteInferiorPu:F2} (MT) / {Config.LimiteInferiorBtPu:F2} (BT) a {Config.LimiteSuperiorPu:F2} pu (PRODIST)");
+Console.WriteLine($"Folga:    {Config.ToleranciaPioraPu:F4} pu (barras que já violam sem GD)");
 
 var sim = new Simulador();
 try
@@ -62,8 +65,8 @@ int Executar()
             }
             else
             {
-                Config.LimiteSuperiorBase[barra] = v;
-                Console.WriteLine($"  {barra}: {v:F4} pu  -> limite desta barra passa a ser {v:F4} pu (a GD não pode piorar)");
+                Config.LimiteSuperiorBase[barra] = v + Config.ToleranciaPioraPu;
+                Console.WriteLine($"  {barra}: {v:F4} pu  -> limite desta barra passa a ser {v + Config.ToleranciaPioraPu:F4} pu (a GD não pode piorar)");
             }
         }
         Config.BarrasIgnoradas = ignoradas.ToArray();
@@ -143,17 +146,21 @@ int Executar()
         return 1;
     }
 
-    // Fase 1 (obrigatória): eliminar a sobretensão sem piorar a subtensão que já existia
-    var solSobre = otimizador.Resolver("Sobretensão", Math.Min(Config.LimiteInferiorPu, cenario.VMin));
-    var solucoes = new List<OtimizadorBaterias.Solucao> { solSobre };
+    // Objetivo: resolver sobretensão E subtensão com o menor custo (e, empatando, menos baterias)
+    var solucao = otimizador.Resolver("Sobretensão + subtensão", exigirSubtensao: true, cenario);
+    var solucoes = new List<OtimizadorBaterias.Solucao> { solucao };
 
-    // Fase 2 (desejável): partindo da fase 1, também corrigir a subtensão (descarga noturna)
-    if (solSobre.Viavel && solSobre.Resultado.VMin < Config.LimiteInferiorPu)
-        solucoes.Add(otimizador.Resolver("Sobretensão + subtensão", Config.LimiteInferiorPu, solSobre));
+    // Se o catálogo não consegue resolver as duas, mostra também a solução mais barata que resolve
+    // a sobretensão sem piorar a subtensão (para não sair sem nenhuma resposta útil)
+    if (!solucao.Viavel)
+    {
+        Console.WriteLine("\nNão foi possível resolver sobretensão e subtensão juntas; buscando a solução só para a sobretensão.");
+        solucoes.Add(otimizador.Resolver("Só sobretensão (alternativa)", exigirSubtensao: false, cenario));
+    }
 
     Relatorios.ImprimirSolucoes([.. solucoes]);
 
-    var final = solucoes.LastOrDefault(s => s.Viavel) ?? solSobre;
+    var final = solucoes.FirstOrDefault(s => s.Viavel) ?? solucao;
     Relatorios.CompararResumo("ETAPA 3: SEM GD x COM GD x COM BATERIAS", "comparacao_resumo_baterias.csv",
         [("Sem GD", casoBase), ("Com GD", cenario), .. solucoes.Select(s => ($"Bat.: {s.Nome}", s.Resultado))]);
     Relatorios.CompararHoras($"PERFIL HORÁRIO: COM GD x COM BATERIAS ({final.Nome})", "comparacao_horaria_baterias.csv",

@@ -24,6 +24,7 @@ public class Simulador
     {
         dss.Text.Command = $"Compile \"{Config.CaminhoDss}\"";
         dss.Text.Command = "Set MaxControlIter=100";   // reguladores em cascata podem precisar de mais que o padrão
+        dss.Text.Command = "Set MaxIterations=100";    // circuitos grandes (milhares de barras) passam das 15 iterações padrão
         AdicionarMedidor();
         nomesBaterias.Clear();
         if (baterias is { Count: > 0 }) AdicionarBaterias(baterias);
@@ -68,13 +69,23 @@ public class Simulador
             Cmd($"New LoadShape.Despacho_{modelo.Id} npts=24 interval=1 mult=({pontos})");
         }
 
+        // Curva volt-var: reativo máximo injetado na tensão mínima, absorvido na máxima, zona morta no meio
+        if (Config.VoltVar)
+        {
+            double vInf = Config.LimiteInferiorPu, vSup = Config.LimiteSuperiorPu;
+            Cmd($"New XYcurve.CurvaVoltVar npts=6 Xarray=[0.5 {vInf} {vInf + 0.02} {vSup - 0.02} {vSup} 1.5] Yarray=[1 1 0 0 -1 -1]");
+        }
+
         for (int i = 0; i < baterias.Count; i++)
         {
             var (barra, m) = baterias[i];
             circ.SetActiveBus(barra);
             double kvLL = circ.ActiveBus.kVBase * Math.Sqrt(3);
             string nome = $"BAT{i + 1}_{barra}";
-            Cmd($"New Storage.{nome} phases=3 conn=delta bus1={barra} kV={kvLL:F3} kWrated={m.KW} kWhrated={m.KWh} kva={m.KW} %reserve={Config.ReservaPct} %stored={socInicial[m.Id]:F3} %EffCharge={Config.EficienciaPct} %EffDischarge={Config.EficienciaPct} %IdlingkW=0 dispmode=follow daily=Despacho_{m.Id}");
+            // WattPriority: a potência ativa do despacho é respeitada; o reativo usa só a folga de kVA
+            Cmd($"New Storage.{nome} phases=3 conn=delta bus1={barra} kV={kvLL:F3} kWrated={m.KW} kWhrated={m.KWh} kva={m.KvaInversor} kvarMax={m.KvaInversor} kvarMaxAbs={m.KvaInversor} WattPriority=yes %reserve={Config.ReservaPct} %stored={socInicial[m.Id]:F3} %EffCharge={Config.EficienciaPct} %EffDischarge={Config.EficienciaPct} %IdlingkW=0 dispmode=follow daily=Despacho_{m.Id}");
+            if (Config.VoltVar)
+                Cmd($"New InvControl.VV_{nome} DERList=[Storage.{nome}] mode=VOLTVAR voltage_curvex_ref=rated vvc_curve1=CurvaVoltVar RefReactivePower=VARMAX deltaQ_factor=0.3");
             nomesBaterias.Add(nome);
         }
     }
@@ -161,10 +172,13 @@ public class Simulador
         if (circ.Loads.Count == 0) problemas.Add("O circuito não tem cargas (Load): não há onde instalar a GD.");
         // O OpenDSS tem uma lista padrão de VoltageBases, então o teste é se cada barra recebeu uma base
         var semBase = new List<string>();
+        Config.KvBaseLL.Clear();
         foreach (string barra in circ.AllBusNames)
         {
             circ.SetActiveBus(barra);
-            if (circ.ActiveBus.kVBase <= 0) semBase.Add(barra);
+            double kvBase = circ.ActiveBus.kVBase;
+            if (kvBase <= 0) semBase.Add(barra);
+            Config.KvBaseLL[NomeBarra(barra)] = kvBase * Math.Sqrt(3);   // usado no limite PRODIST (BT x MT)
         }
         if (semBase.Count > 0)
             problemas.Add($"{semBase.Count} barra(s) sem tensão de base (ex.: {string.Join(", ", semBase.Take(5))}). " +
@@ -225,7 +239,8 @@ public class Simulador
             int hora = circ.Solution.Hour;
             string[] nos = circ.AllNodeNames;
             double[] pu = circ.AllBusVmagPu;
-            double vMaxHora = double.MinValue, vMinHora = double.MaxValue, excessoHora = double.MinValue;
+            double vMaxHora = double.MinValue, vMinHora = double.MaxValue;
+            var med = Medir(nos, pu);
 
             for (int k = 0; k < nos.Length; k++)
             {
@@ -233,9 +248,8 @@ public class Simulador
                 vMaxBarra[barra] = Math.Max(vMaxBarra.GetValueOrDefault(barra, double.MinValue), pu[k]);
                 vMinBarra[barra] = Math.Min(vMinBarra.GetValueOrDefault(barra, double.MaxValue), pu[k]);
 
-                if (Config.BarrasIgnoradas.Contains(barra)) continue;
+                if (Config.BarrasIgnoradas.Contains(barra) || pu[k] <= 0) continue;
 
-                excessoHora = Math.Max(excessoHora, pu[k] - Config.LimiteSuperior(barra));
                 vMaxHora = Math.Max(vMaxHora, pu[k]);
                 vMinHora = Math.Min(vMinHora, pu[k]);
                 if (pu[k] > vMax) { vMax = pu[k]; noMax = nos[k]; horaMax = hora; }
@@ -259,12 +273,83 @@ public class Simulador
                 double[] s = circ.ActiveCktElement.Powers;
                 for (int k = 0; k < s.Length; k += 2) pBat -= s[k];
             }
-            horas.Add(new ResultadoHora(hora, vMaxHora, vMinHora, pSub, pGd, perdas, pBat, excessoHora));
+            horas.Add(new ResultadoHora(hora, vMaxHora, vMinHora, pSub, pGd, perdas, pBat,
+                                        med.ExcSup, med.ExcInf, med.SomaSup, med.SomaInf));
         }
         return new ResultadoDia(fator, kwGd, vMax, noMax, horaMax, vMin, noMin, horaMin, vMaxBarra, vMinBarra, horas)
         {
             Baterias = baterias ?? [],
         };
+    }
+
+    // Violações de tensão no estado atual, nó a nó, com os limites de cada barra (PRODIST BT/MT,
+    // relaxação do caso base). Nós desenergizados (0 pu, ex.: atrás de chave aberta) não contam.
+    static (double ExcSup, double ExcInf, double SomaSup, double SomaInf) Medir(string[] nos, double[] pu)
+    {
+        double excSup = double.MinValue, excInf = double.MinValue, somaSup = 0, somaInf = 0;
+        for (int k = 0; k < nos.Length; k++)
+        {
+            string barra = NomeBarra(nos[k]);
+            if (pu[k] <= 0 || Config.BarrasIgnoradas.Contains(barra)) continue;
+            double sup = pu[k] - Config.LimiteSuperior(barra);
+            double inf = Config.LimiteInferior(barra) - pu[k];
+            excSup = Math.Max(excSup, sup);
+            excInf = Math.Max(excInf, inf);
+            if (sup > 0) somaSup += sup;
+            if (inf > 0) somaInf += inf;
+        }
+        return (excSup, excInf, somaSup, somaInf);
+    }
+
+    // TRIAGEM das barras candidatas: em vez de simular 24 h para cada barra e modelo, coloca uma
+    // pequena carga de teste ("sonda") em cada candidata, resolve só a hora crítica (com os taps
+    // congelados) e mede quanto a violação somada da rede diminui.
+    //  - hora de pior sobretensão: a sonda ABSORVE kW (e kvar, se volt-var), como a bateria carregando;
+    //  - hora de pior subtensão: a sonda INJETA kW (e kvar), como a bateria descarregando.
+    // Pontuação da barra = soma das reduções relativas (0 a 1 em cada hora). Barras com pontuação
+    // alta são as que mais aliviam a violação por kW, e só elas vão para a avaliação completa.
+    public Dictionary<string, double> Triagem(double fator, IReadOnlyList<Bateria> baterias, ResultadoDia r,
+                                              IReadOnlyList<string> candidatas, double kwSonda)
+    {
+        var pontos = candidatas.ToDictionary(c => c, _ => 0.0);
+        var horas = new List<(int hora, bool sobre)>();
+        var hSup = r.Horas.Where(h => h.SomaExcSup > 0).MaxBy(h => h.SomaExcSup);
+        var hInf = r.Horas.Where(h => h.SomaExcInf > 0).MaxBy(h => h.SomaExcInf);
+        if (hSup is not null) horas.Add((hSup.Hora, true));
+        if (hInf is not null) horas.Add((hInf.Hora, false));
+
+        var circ = dss.ActiveCircuit;
+        double kvarSonda = Config.VoltVar ? kwSonda : 0;
+        foreach (var (hora, sobre) in horas)
+        {
+            SimularDia(fator, baterias, pararNaHora: hora);
+            dss.Text.Command = "Set ControlMode=OFF";   // congela taps: mede só o efeito elétrico local
+            var m0 = Medir(circ.AllNodeNames, circ.AllBusVmagPu);
+            double e0 = sobre ? m0.SomaSup : m0.SomaInf;
+            if (e0 <= 0) continue;
+
+            string elemento = sobre ? "Load.Sonda" : "Generator.Sonda";
+            bool criado = false;
+            foreach (var barra in candidatas)
+            {
+                double kv = Config.KvBaseLL.GetValueOrDefault(barra);
+                if (kv <= 0) continue;
+                if (!criado)
+                {
+                    Cmd($"New {elemento} phases=3 conn=delta bus1={barra} kV={kv:F4} kW={kwSonda} kvar={kvarSonda} model=1 vminpu=0.5 vmaxpu=1.5");
+                    criado = true;
+                }
+                else Cmd($"{elemento}.bus1={barra} kV={kv:F4}");
+
+                try { circ.Solution.SolveNoControl(); }
+                catch { continue; }
+                if (!circ.Solution.Converged) continue;
+
+                var m = Medir(circ.AllNodeNames, circ.AllBusVmagPu);
+                pontos[barra] += (e0 - (sobre ? m.SomaSup : m.SomaInf)) / e0;
+            }
+        }
+        return pontos;
     }
 
     // Busca binária entre o último fator sem violação e o primeiro com violação,
