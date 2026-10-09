@@ -8,10 +8,13 @@ public class Simulador
 {
     readonly DSS dss = new() { AllowEditor = false };   // "Show" dentro do .dss não abre o bloco de notas
 
-    // Todo comando com número deve passar por aqui: o Windows em pt-BR formata 14.376 como "14,376",
+    // Todo número que vai para o OpenDSS passa por aqui: o Windows em pt-BR formata 14.376 como "14,376",
     // e o OpenDSS lê a vírgula como separador (kV=14 e "376" vai para outro parâmetro).
+    // Cmd: comando inteiro; Inv: um trecho (para montar comandos longos em partes legíveis).
     public void Cmd(FormattableString comando) =>
         dss.Text.Command = FormattableString.Invariant(comando);
+
+    static string Inv(FormattableString trecho) => FormattableString.Invariant(trecho);
 
     // Janelas de carga/descarga das baterias (definidas a partir do caso com violação)
     public Despacho? Despacho { get; set; }
@@ -23,8 +26,9 @@ public class Simulador
     public double MontarCircuito(double fator, IReadOnlyList<Bateria>? baterias = null)
     {
         dss.Text.Command = $"Compile \"{Config.CaminhoDss}\"";
-        dss.Text.Command = "Set MaxControlIter=100";   // reguladores em cascata podem precisar de mais que o padrão
-        dss.Text.Command = "Set MaxIterations=100";    // circuitos grandes (milhares de barras) passam das 15 iterações padrão
+        // Reguladores em cascata e circuitos grandes (milhares de barras) passam dos limites padrão do OpenDSS
+        dss.Text.Command = "Set MaxControlIter=100";
+        dss.Text.Command = "Set MaxIterations=100";
         foreach (var elemento in Config.ElementosDesativados)
             dss.Text.Command = $"Disable {elemento}";
         AdicionarMedidor();
@@ -48,7 +52,9 @@ public class Simulador
             double pmpp = gd.kw * fator;
             double kva = pmpp * 1.1;
             totalKw += pmpp;
-            Cmd($"New PVSystem.GD_{gd.nome} phases={gd.fases} {BusDoPv(gd.bus, gd.fases, gd.delta)} kV={gd.kv} kVA={kva:F4} Pmpp={pmpp:F4} irradiance=1 daily=CurvaSolar");
+            string ligacao = Inv($"phases={gd.fases} {BusDoPv(gd.bus, gd.fases, gd.delta)} kV={gd.kv}");
+            string potencia = Inv($"kVA={kva:F4} Pmpp={pmpp:F4}");
+            dss.Text.Command = $"New PVSystem.GD_{gd.nome} {ligacao} {potencia} irradiance=1 daily=CurvaSolar";
         }
         return totalKw;
     }
@@ -92,7 +98,8 @@ public class Simulador
         if (Config.VoltVar)
         {
             double vInf = Config.LimiteInferiorPu, vSup = Config.LimiteSuperiorPu;
-            Cmd($"New XYcurve.CurvaVoltVar npts=6 Xarray=[0.5 {vInf} {vInf + 0.02} {vSup - 0.02} {vSup} 1.5] Yarray=[1 1 0 0 -1 -1]");
+            string x = Inv($"0.5 {vInf} {vInf + 0.02} {vSup - 0.02} {vSup} 1.5");
+            dss.Text.Command = $"New XYcurve.CurvaVoltVar npts=6 Xarray=[{x}] Yarray=[1 1 0 0 -1 -1]";
         }
 
         for (int i = 0; i < baterias.Count; i++)
@@ -102,9 +109,15 @@ public class Simulador
             double kvLL = circ.ActiveBus.kVBase * Math.Sqrt(3);
             string nome = $"BAT{i + 1}_{barra}";
             // WattPriority: a potência ativa do despacho é respeitada; o reativo usa só a folga de kVA
-            Cmd($"New Storage.{nome} phases=3 conn=delta bus1={barra} kV={kvLL:F3} kWrated={m.KW} kWhrated={m.KWh} kva={m.KvaInversor} kvarMax={m.KvaInversor} kvarMaxAbs={m.KvaInversor} WattPriority=yes %reserve={Config.ReservaPct} %stored={socInicial[m.Id]:F3} %EffCharge={Config.EficienciaPct} %EffDischarge={Config.EficienciaPct} %IdlingkW=0 dispmode=follow daily=Despacho_{m.Id}");
+            string ligacao = Inv($"phases=3 conn=delta bus1={barra} kV={kvLL:F3}");
+            string potencia = Inv($"kWrated={m.KW} kWhrated={m.KWh} kva={m.KvaInversor}") + " " +
+                              Inv($"kvarMax={m.KvaInversor} kvarMaxAbs={m.KvaInversor} WattPriority=yes");
+            string energia = Inv($"%reserve={Config.ReservaPct} %stored={socInicial[m.Id]:F3}") + " " +
+                             Inv($"%EffCharge={Config.EficienciaPct} %EffDischarge={Config.EficienciaPct} %IdlingkW=0");
+            dss.Text.Command = $"New Storage.{nome} {ligacao} {potencia} {energia} dispmode=follow daily=Despacho_{m.Id}";
             if (Config.VoltVar)
-                Cmd($"New InvControl.VV_{nome} DERList=[Storage.{nome}] mode=VOLTVAR voltage_curvex_ref=rated vvc_curve1=CurvaVoltVar RefReactivePower=VARMAX deltaQ_factor=0.3");
+                dss.Text.Command = $"New InvControl.VV_{nome} DERList=[Storage.{nome}] mode=VOLTVAR voltage_curvex_ref=rated " +
+                                   "vvc_curve1=CurvaVoltVar RefReactivePower=VARMAX deltaQ_factor=0.3";
             nomesBaterias.Add(nome);
         }
     }
@@ -267,9 +280,10 @@ public class Simulador
                 if (mapa.Neutro[k]) continue;
                 string barra = mapa.Barras[k];
                 vMaxBarra[barra] = Math.Max(vMaxBarra.GetValueOrDefault(barra, double.MinValue), pu[k]);
+                if (pu[k] <= 0) continue;   // nó desligado (atrás de chave aberta, ilhado): não é tensão de atendimento
                 vMinBarra[barra] = Math.Min(vMinBarra.GetValueOrDefault(barra, double.MaxValue), pu[k]);
 
-                if (!mapa.Usar[k] || pu[k] <= 0) continue;
+                if (!mapa.Usar[k]) continue;
 
                 vMaxHora = Math.Max(vMaxHora, pu[k]);
                 vMinHora = Math.Min(vMinHora, pu[k]);
@@ -297,6 +311,9 @@ public class Simulador
             horas.Add(new ResultadoHora(hora, vMaxHora, vMinHora, pSub, pGd, perdas, pBat,
                                         med.ExcSup, med.ExcInf, med.SomaSup, med.SomaInf));
         }
+        // Barra desligada o dia inteiro: Vmax e Vmin = 0 (os relatórios a mostram como "desligada")
+        foreach (var barra in vMaxBarra.Keys)
+            vMinBarra.TryAdd(barra, 0);
         return new ResultadoDia(fator, kwGd, vMax, noMax, horaMax, vMin, noMin, horaMin, vMaxBarra, vMinBarra, horas)
         {
             Baterias = baterias ?? [],
@@ -402,8 +419,9 @@ public class Simulador
 
         // Circuito grande: 1ª passada só na pior hora de cada tipo (todas as barras);
         // 2ª passada nas demais horas, só nas 2 x 'manter' barras melhores da 1ª
-        var etapa1 = SondarHoras(fator, baterias, horas.Where(h => h.pior).Select(h => (h.hora, h.sobre, h.peso)).ToList(), candidatas, kwSonda);
+        var piorHora = horas.Where(h => h.pior).Select(h => (h.hora, h.sobre, h.peso)).ToList();
         var resto = horas.Where(h => !h.pior).Select(h => (h.hora, h.sobre, h.peso)).ToList();
+        var etapa1 = SondarHoras(fator, baterias, piorHora, candidatas, kwSonda);
         if (resto.Count == 0) return etapa1;
         var melhores = etapa1.OrderByDescending(p => p.Value).Take(2 * manter).Select(p => p.Key).ToList();
         foreach (var (barra, nota) in SondarHoras(fator, baterias, resto, melhores, kwSonda))
@@ -451,7 +469,8 @@ public class Simulador
                     double kv = Config.KvBaseLL.GetValueOrDefault(barra);
                     if (kv <= 0) continue;
                     if (criados.Add(elemento))
-                        Cmd($"New {elemento} phases=3 conn=delta bus1={barra} kV={kv:F4} kW={kwSonda} kvar={kvarSonda} model=1 vminpu=0.5 vmaxpu=1.5");
+                        dss.Text.Command = Inv($"New {elemento} phases=3 conn=delta bus1={barra} kV={kv:F4}") +
+                                           Inv($" kW={kwSonda} kvar={kvarSonda} model=1 vminpu=0.5 vmaxpu=1.5");
                     else
                         Cmd($"{elemento}.bus1={barra} kV={kv:F4} enabled=yes");
 

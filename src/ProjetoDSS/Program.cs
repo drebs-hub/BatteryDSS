@@ -64,31 +64,70 @@ int Executar()
     // Barras que já estão acima do limite, ou a menos de 'folga' dele, SEM GD: qualquer ruído de tap
     // já contaria como "quebra", então o limite delas passa a ser a tensão do caso base + folga
     double limiteFolga = Config.LimiteSuperiorPu - Config.ToleranciaPioraPu;
-    var noLimite = casoBase.VMaxBarra.Where(p => !Config.BarrasIgnoradas.Contains(p.Key) && p.Value > limiteFolga).ToList();
+    var noLimite = casoBase.VMaxBarra.Where(p => !Config.BarrasIgnoradas.Contains(p.Key) && p.Value > limiteFolga)
+                                     .OrderByDescending(p => p.Value).ToList();
+    bool recalcular = false;
     if (noLimite.Count > 0)
     {
-        Console.WriteLine($"\nAVISO: sem nenhuma GD, há barras acima de {Config.LimiteSuperiorPu:F3} pu ou a menos de {Config.ToleranciaPioraPu} pu dele:");
+        Console.WriteLine($"\nAVISO: sem nenhuma GD, há {noLimite.Count} barra(s) acima de {Config.LimiteSuperiorPu:F3} pu " +
+                          $"ou a menos de {Config.ToleranciaPioraPu} pu dele:");
         var reguladas = sim.BarrasReguladas();
         var ignoradas = Config.BarrasIgnoradas.ToList();
 
+        int listadas = 0;
         foreach (var (barra, v) in noLimite)
         {
             // Saída de regulador ACIMA do limite: a tensão é definida pelo ajuste do regulador (vreg, R, X),
             // não pela GD, e nenhuma bateria muda isso -> fica fora do critério (se o usuário não fixou --ignorar)
-            if (v > Config.LimiteSuperiorPu && Config.BarrasIgnoradasUsuario is null && reguladas.TryGetValue(barra, out var controle))
+            string texto;
+            bool saidaDeRegulador = v > Config.LimiteSuperiorPu && Config.BarrasIgnoradasUsuario is null
+                                    && reguladas.ContainsKey(barra);
+            if (saidaDeRegulador)
             {
                 ignoradas.Add(barra);
-                Console.WriteLine($"  {barra}: {v:F4} pu  -> saída do regulador {controle}; fica fora do critério (revise o ajuste dele no .dss)");
+                texto = $"  {barra}: {v:F4} pu  -> saída do regulador {reguladas[barra]}; fica fora do critério " +
+                        "(revise o ajuste dele no .dss)";
             }
             else
             {
                 Config.LimiteSuperiorBase[barra] = v + Config.ToleranciaPioraPu;
-                Console.WriteLine($"  {barra}: {v:F4} pu  -> limite desta barra passa a ser {v + Config.ToleranciaPioraPu:F4} pu (a GD não pode piorar)");
+                texto = $"  {barra}: {v:F4} pu  -> limite desta barra passa a ser {v + Config.ToleranciaPioraPu:F4} pu " +
+                        "(a GD não pode piorar)";
             }
+            if (listadas++ < Config.MaxListadas) Console.WriteLine(texto);
         }
+        AvisarRestantes(noLimite.Count);
         Config.BarrasIgnoradas = ignoradas.ToArray();
-        casoBase = sim.SimularDia(0);   // recalcula o excesso com os novos limites
+        recalcular = true;
     }
+
+    // Subtensão CRÍTICA (PRODIST) já sem GD: pede obra na rede, não bateria. Essas barras saem do que a
+    // otimização precisa resolver: o limite delas passa a ser a tensão do caso base - folga (não pode piorar).
+    var criticas = casoBase.VMinBarra
+        .Where(p => !Config.BarrasIgnoradas.Contains(p.Key) && p.Value > 0 && p.Value < Config.LimiteCriticoPu(p.Key))
+        .OrderBy(p => p.Value).ToList();
+    if (criticas.Count > 0)
+    {
+        if (Config.ResolverSubtensaoCritica)
+            Console.WriteLine($"\nAVISO: sem nenhuma GD, {criticas.Count} barra(s) em subtensão crítica " +
+                              $"(mínima {criticas[0].Value:F4} pu em {criticas[0].Key}); " +
+                              "a otimização vai tentar resolvê-las (--resolver-subtensao-critica)");
+        else
+        {
+            Console.WriteLine($"\nAVISO: sem nenhuma GD, {criticas.Count} barra(s) em subtensão CRÍTICA " +
+                              "(PRODIST: < 0,87 pu na BT, < 0,90 pu na MT).");
+            Console.WriteLine("  Isso pede obra na rede, não bateria: essas barras só não podem piorar " +
+                              "(use --resolver-subtensao-critica para tentar resolver).");
+            foreach (var (barra, v) in criticas.Take(Config.MaxListadas))
+                Console.WriteLine($"  {barra}: {v:F4} pu  -> limite inferior desta barra passa a ser " +
+                                  $"{v - Config.ToleranciaPioraPu:F4} pu");
+            AvisarRestantes(criticas.Count);
+            foreach (var (barra, v) in criticas)
+                Config.LimiteInferiorBase[barra] = v - Config.ToleranciaPioraPu;
+            recalcular = true;
+        }
+    }
+    if (recalcular) casoBase = sim.SimularDia(0);   // recalcula o excesso com os novos limites
     Relatorios.Imprimir("CASO BASE (sem GD)", casoBase);
 
     // ---------- ETAPA 2a: AUMENTAR A GD ATÉ VIOLAR O LIMITE (varredura grossa) ----------
@@ -203,6 +242,13 @@ int Executar()
     Console.WriteLine($"\nSaídas exportadas em {Config.PastaSaida}");
     Console.WriteLine("Gráficos: perfil_tensao.html, perfil_baterias_dia.html, perfil_baterias_noite.html");
     return 0;
+}
+
+// Fecha uma lista de barras no console que foi cortada em Config.MaxListadas
+static void AvisarRestantes(int total)
+{
+    if (total > Config.MaxListadas)
+        Console.WriteLine($"  ... e mais {total - Config.MaxListadas} barra(s) com a mesma regra");
 }
 
 // Resolve o dia até a hora pedida e lê o perfil de tensão x distância nesse instante

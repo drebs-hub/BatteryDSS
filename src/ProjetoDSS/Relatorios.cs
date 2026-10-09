@@ -13,12 +13,17 @@ public static class Relatorios
     {
         Directory.CreateDirectory(Config.PastaSaida);
         foreach (var arq in Directory.GetFiles(Config.PastaSaida))
-            if (arq.EndsWith(".csv", StringComparison.OrdinalIgnoreCase) || arq.EndsWith(".html", StringComparison.OrdinalIgnoreCase))
+            if (Path.GetExtension(arq).ToLowerInvariant() is ".csv" or ".html")
                 File.Delete(arq);
     }
 
+    // Barra sem tensão o dia inteiro (vmax = 0): desligada, fora da contagem de violações.
+    // Subtensão crítica que já existia sem GD (e não piorou): pede obra na rede, fica fora da contagem.
     static string Status(string barra, double vmax, double vmin) =>
-        vmax > Config.LimiteSuperior(barra) ? "SOBRETENSÃO" : vmin < Config.LimiteInferior(barra) ? "SUBTENSÃO" : "ok";
+        vmax <= 0 ? "desligada"
+        : vmax > Config.LimiteSuperior(barra) ? "SOBRETENSÃO"
+        : vmin < Config.LimiteInferior(barra) ? "SUBTENSÃO"
+        : vmin < Config.LimiteInferiorProdist(barra) ? "subtensão crítica pré-existente" : "ok";
 
     public static void Imprimir(string titulo, ResultadoDia r)
     {
@@ -54,6 +59,7 @@ public static class Relatorios
             ("Fluxo reverso?",               r => r.PSubMinKw < 0 ? "SIM" : "não"),
             ("Barras em sobretensão",        r => ContarBarras(r, sobre: true).ToString()),
             ("Barras em subtensão",          r => ContarBarras(r, sobre: false).ToString()),
+            ("  crítica pré-existente",      r => ContarCriticas(r).ToString()),
         };
 
         // Largura de cada coluna = maior texto dela (nome do cenário ou valor) + 2
@@ -70,26 +76,36 @@ public static class Relatorios
     }
 
     static int ContarBarras(ResultadoDia r, bool sobre) =>
-        r.VMaxBarra.Keys.Where(b => !Config.BarrasIgnoradas.Contains(b))
+        r.VMaxBarra.Keys.Where(b => !Config.BarrasIgnoradas.Contains(b) && r.VMaxBarra[b] > 0)
                         .Count(b => sobre ? r.VMaxBarra[b] > Config.LimiteSuperior(b) : r.VMinBarra[b] < Config.LimiteInferior(b));
 
+    // Subtensão crítica que já havia sem GD e não piorou (fora de "Barras em subtensão")
+    static int ContarCriticas(ResultadoDia r) =>
+        Config.LimiteInferiorBase.Keys.Count(b => r.VMaxBarra.GetValueOrDefault(b) > 0
+            && r.VMinBarra[b] >= Config.LimiteInferior(b) && r.VMinBarra[b] < Config.LimiteInferiorProdist(b));
+
     // Perfil ao longo do dia, cenário "antes" x "depois" (Vmax, Vmin, subestação, GD e baterias)
-    public static void CompararHoras(string titulo, string arquivo, (string nome, ResultadoDia r) antes, (string nome, ResultadoDia r) depois)
+    public static void CompararHoras(string titulo, string arquivo,
+                                     (string nome, ResultadoDia r) antes, (string nome, ResultadoDia r) depois)
     {
         var (na, ra) = antes;
         var (nd, rd) = depois;
         Console.WriteLine($"\n===== {titulo} =====");
         Console.WriteLine($"Colunas: [A] = {na} | [D] = {nd}   (P bat.: + descarrega, - carrega)");
-        Console.WriteLine($"{"Hora",4} | {"Vmax A",7} {"Vmax D",7} | {"Vmin A",7} {"Vmin D",7} | {"Psub A",8} {"Psub D",8} | {"P GD",7} {"P bat.",8} | {"Perdas A",8} {"Perdas D",8}");
+        Console.WriteLine($"{"Hora",4} | {"Vmax A",7} {"Vmax D",7} | {"Vmin A",7} {"Vmin D",7} | " +
+                          $"{"Psub A",8} {"Psub D",8} | {"P GD",7} {"P bat.",8} | {"Perdas A",8} {"Perdas D",8}");
 
         var csv = new StringBuilder($"Hora;Vmax {na} (pu);Vmax {nd} (pu);Vmin {na} (pu);Vmin {nd} (pu);" +
-                                    $"P subestação {na} (kW);P subestação {nd} (kW);P GD {nd} (kW);P baterias {nd} (kW);Perdas {na} (kW);Perdas {nd} (kW)\n");
+                                    $"P subestação {na} (kW);P subestação {nd} (kW);P GD {nd} (kW);P baterias {nd} (kW);" +
+                                    $"Perdas {na} (kW);Perdas {nd} (kW)\n");
         for (int i = 0; i < ra.Horas.Count; i++)
         {
             var a = ra.Horas[i];
             var d = rd.Horas[i];
             string alerta = (d.ExcessoSup > 0 ? "  <-- sobretensão" : "") + (d.ExcessoInf > 0 ? "  <-- subtensão" : "");
-            Console.WriteLine($"{a.Hora,4} | {a.VMax,7:F4} {d.VMax,7:F4} | {a.VMin,7:F4} {d.VMin,7:F4} | {a.PSubKw,8:F1} {d.PSubKw,8:F1} | {d.PGdKw,7:F1} {d.PBatKw,8:F1} | {a.PerdasKw,8:F1} {d.PerdasKw,8:F1}{alerta}");
+            Console.WriteLine($"{a.Hora,4} | {a.VMax,7:F4} {d.VMax,7:F4} | {a.VMin,7:F4} {d.VMin,7:F4} | " +
+                              $"{a.PSubKw,8:F1} {d.PSubKw,8:F1} | {d.PGdKw,7:F1} {d.PBatKw,8:F1} | " +
+                              $"{a.PerdasKw,8:F1} {d.PerdasKw,8:F1}{alerta}");
             csv.AppendLine(string.Join(";", a.Hora,
                 a.VMax.ToString("F4", br), d.VMax.ToString("F4", br),
                 a.VMin.ToString("F4", br), d.VMin.ToString("F4", br),
@@ -107,15 +123,19 @@ public static class Relatorios
         {
             int largura = Math.Max(8, s.Baterias.Select(b => b.Barra.Length).DefaultIfEmpty(0).Max());
             Console.WriteLine($"\n===== SOLUÇÃO: {s.Nome} =====");
-            Console.WriteLine(s.Viavel ? "Status: RESOLVIDO" : "Status: NÃO RESOLVIDO com o catálogo (abaixo, a melhor tentativa encontrada)");
+            Console.WriteLine(s.Viavel ? "Status: RESOLVIDO"
+                                       : "Status: NÃO RESOLVIDO com o catálogo (abaixo, a melhor tentativa encontrada)");
             Console.WriteLine($"{"Barra".PadRight(largura)} {"Modelo",-10} {"kW",7} {"kWh",7} {"Custo (R$)",14}");
             foreach (var b in s.Baterias)
             {
-                Console.WriteLine($"{b.Barra.PadRight(largura)} {b.Modelo.Id,-10} {b.Modelo.KW,7:F0} {b.Modelo.KWh,7:F0} {b.Modelo.Custo.ToString("N0", br),14}");
+                Console.WriteLine($"{b.Barra.PadRight(largura)} {b.Modelo.Id,-10} {b.Modelo.KW,7:F0} {b.Modelo.KWh,7:F0} " +
+                                  $"{b.Modelo.Custo.ToString("N0", br),14}");
                 csv.AppendLine(string.Join(";", s.Nome, s.Viavel ? "sim" : "não", b.Barra, b.Modelo.Id,
                     b.Modelo.KW.ToString(br), b.Modelo.KWh.ToString(br), b.Modelo.Custo.ToString("F2", br)));
             }
-            Console.WriteLine($"{"TOTAL".PadRight(largura)} {s.Baterias.Count + " bateria(s)",-10} {s.Baterias.Sum(b => b.Modelo.KW),7:F0} {s.Baterias.Sum(b => b.Modelo.KWh),7:F0} {s.Custo.ToString("N0", br),14}");
+            double kw = s.Baterias.Sum(b => b.Modelo.KW), kwh = s.Baterias.Sum(b => b.Modelo.KWh);
+            Console.WriteLine($"{"TOTAL".PadRight(largura)} {s.Baterias.Count + " bateria(s)",-10} {kw,7:F0} {kwh,7:F0} " +
+                              $"{s.Custo.ToString("N0", br),14}");
             Console.WriteLine($"Vmax: {s.Resultado.VMax:F4} pu ({s.Resultado.NoVMax}, {s.Resultado.HoraVMax}h) | " +
                               $"Vmin: {s.Resultado.VMin:F4} pu ({s.Resultado.NoVMin}, {s.Resultado.HoraVMin}h)");
         }
@@ -149,7 +169,8 @@ public static class Relatorios
             string stCom = ignorada ? "referência" : Status(barra, com.VMaxBarra[barra], com.VMinBarra[barra]);
 
             if (noConsole.Contains(barra))
-                Console.WriteLine($"{barra.PadRight(largura)} {sem.VMaxBarra[barra],8:F4} {hc.VMaxBarra[barra],8:F4} {com.VMaxBarra[barra],9:F4} {dv,8:+0.0000;-0.0000}  {stCom}");
+                Console.WriteLine($"{barra.PadRight(largura)} {sem.VMaxBarra[barra],8:F4} {hc.VMaxBarra[barra],8:F4} " +
+                                  $"{com.VMaxBarra[barra],9:F4} {dv,8:+0.0000;-0.0000}  {stCom}");
             csv.AppendLine(string.Join(";", barra,
                 sem.VMaxBarra[barra].ToString("F4", br), hc.VMaxBarra[barra].ToString("F4", br),
                 com.VMaxBarra[barra].ToString("F4", br), dv.ToString("F4", br),

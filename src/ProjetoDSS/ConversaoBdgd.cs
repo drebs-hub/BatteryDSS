@@ -14,8 +14,13 @@ public static class ConversaoBdgd
         string caminho = Config.CaminhoBdgd!;
         Console.WriteLine($"BDGD:     {caminho}");
         using var gdb = BdgdGdb.Open(CaminhoGdal(caminho));
-        var exportador = new OpenDssExporter(gdb, new OpenDssExportOptions { IncludeDistributedGeneration = Config.IncluirGdBdgd },
-                                             Console.WriteLine);
+        var opcoes = new OpenDssExportOptions
+        {
+            IncludeDistributedGeneration = Config.IncluirGdBdgd,
+            RepairBtPhases = Config.AjustarFasesBt,
+            MaxRegulatorTargetPu = Config.VregMaxPu,
+        };
+        var exportador = new OpenDssExporter(gdb, opcoes, Console.WriteLine);
 
         var alimentadores = exportador.Feeders();
         if (Config.Alimentador is null || !alimentadores.Contains(Config.Alimentador))

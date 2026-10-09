@@ -18,6 +18,8 @@ public static class Config
     public static string TipoDia { get; set; } = "DU";       // DU (dia útil), SA (sábado) ou DO (domingo/feriado)
     public static int Mes { get; set; } = 1;
     public static bool IncluirGdBdgd { get; set; }           // a GD que já existe na BDGD entra no caso "sem GD"
+    public static bool AjustarFasesBt { get; set; } = true;  // corrige fases da BT inconsistentes no cadastro
+    public static double? VregMaxPu { get; set; }            // alvo máximo dos reguladores (TEN_REG acima disso é limitado)
 
     // Elementos desligados logo após compilar (ex.: "Line.RBT_10800"): dado ruim da BDGD que impede a convergência
     public static string[] ElementosDesativados { get; set; } = [];
@@ -33,9 +35,23 @@ public static class Config
     // Tensão de base fase-fase (kV) de cada barra, preenchida pelo Simulador ao carregar o circuito
     public static Dictionary<string, double> KvBaseLL { get; } = new();
 
+    static bool EhBt(string barra) => KvBaseLL.TryGetValue(barra, out double kv) && kv > 0 && kv < 1.0;
+
+    // Limite PRODIST da barra (sem as exceções do caso base)
+    public static double LimiteInferiorProdist(string barra) =>
+        !VminUsuario && EhBt(barra) ? LimiteInferiorBtPu : LimiteInferiorPu;
+
+    // PRODIST Módulo 8: abaixo destes valores a tensão é CRÍTICA (BT 220/127 V: < 0,87 pu; MT: < 0,90 pu).
+    // Subtensão crítica já SEM GD é problema da rede (precisa de obra: reforço, troca de transformador),
+    // não algo que uma bateria deva resolver: essas barras só não podem piorar (veja LimiteInferiorBase).
+    public static double LimiteCriticoPu(string barra) => EhBt(barra) ? 0.87 : 0.90;
+    public static bool ResolverSubtensaoCritica { get; set; }
+
+    // Barras com subtensão crítica SEM GD: o limite delas passa a ser a tensão do caso base - folga
+    public static Dictionary<string, double> LimiteInferiorBase { get; } = new();
+
     public static double LimiteInferior(string barra) =>
-        !VminUsuario && KvBaseLL.TryGetValue(barra, out double kv) && kv > 0 && kv < 1.0
-            ? LimiteInferiorBtPu : LimiteInferiorPu;
+        Math.Min(LimiteInferiorProdist(barra), LimiteInferiorBase.GetValueOrDefault(barra, double.MaxValue));
 
     // Penetração de GD: fator x kW de cada carga (relativo ao tamanho do circuito, então vale para qualquer .dss)
     public static double PassoFator { get; set; } = 0.05;         // varredura grossa: +5% do kW de cada carga
@@ -54,6 +70,9 @@ public static class Config
     // Folga numérica do "não pode piorar": sem ela, 0,0001 pu de diferença (ruído de tap/LDC)
     // já contaria como quebra
     public static double ToleranciaPioraPu { get; set; } = 0.001;
+
+    // Barras listadas no console em cada aviso (um alimentador da BDGD pode ter centenas)
+    public const int MaxListadas = 15;
 
     public static double LimiteSuperior(string barra) =>
         Math.Max(LimiteSuperiorPu, LimiteSuperiorBase.GetValueOrDefault(barra, 0));
@@ -118,6 +137,10 @@ public static class Config
           --dia <DU|SA|DO>         dia típico: útil, sábado ou domingo/feriado (padrão DU)
           --mes <1-12>             mês da energia das cargas (padrão 1)
           --gd-bdgd                inclui a GD já existente na BDGD no caso "sem GD" (padrão: não inclui)
+          --vreg-max <pu>          limita o alvo dos reguladores cadastrados acima deste valor (ex.: 1,03;
+                                   a Copel cadastra TEN_REG = 1,1, o que deixa a MT acima de 1,05 sem GD)
+          --sem-ajuste-fases       não corrige as fases da BT inconsistentes no cadastro (modelo igual ao
+                                   do bdgd2opendss; alimentadores com esse defeito podem não convergir)
           --desativar <e1,e2,...>  elementos desligados após compilar (ex.: Line.RBT_123), para contornar
                                    dado ruim que impede a convergência (vale também para um .dss qualquer)
 
@@ -127,6 +150,9 @@ public static class Config
           --vmin <pu>              limite inferior único (padrão PRODIST: 0,93 em MT e 0,92 em BT)
           --folga <pu>             folga do "a GD não pode piorar" para barras que já violam sem GD
                                    (padrão 0,001 pu)
+          --resolver-subtensao-critica  tenta resolver também a subtensão CRÍTICA que já existe sem GD
+                                   (< 0,87 pu na BT, < 0,90 pu na MT). Padrão: essas barras só não podem
+                                   piorar, porque pedem obra na rede e não bateria
           --passo <fator>          incremento da GD na varredura, fração do kW das cargas (padrão 0,05)
           --ignorar <b1,b2,...>    barras fora do critério de violação (padrão: detecção automática
                                    da fonte e do secundário da subestação; "nenhuma" para não ignorar)
@@ -187,6 +213,12 @@ public static class Config
                         if (Mes is < 1 or > 12) throw new ArgumentException("--mes deve estar entre 1 e 12.");
                         break;
                     case "--gd-bdgd": IncluirGdBdgd = true; break;
+                    case "--sem-ajuste-fases": AjustarFasesBt = false; break;
+                    case "--resolver-subtensao-critica": ResolverSubtensaoCritica = true; break;
+                    case "--vreg-max":
+                        VregMaxPu = Numero(Valor(), a);
+                        if (VregMaxPu is < 0.9 or > 1.1) throw new ArgumentException("--vreg-max deve estar entre 0,9 e 1,1 pu.");
+                        break;
                     case "--desativar":
                         ElementosDesativados = Valor().Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
                         if (ElementosDesativados.Any(e => !e.Contains('.')))

@@ -36,6 +36,14 @@ public sealed class OpenDssExportOptions
     // Third-party lines become 1 mΩ jumpers (intNeutralizarRedeTerceiros).
     public bool NeutralizeThirdPartyNetworks { get; set; }
 
+    // Makes the BT conductors consistent with the network (BtPhaseRepair). Off: same model as bdgd2opendss,
+    // where an inconsistent registry leaves floating conductors and the power flow may not converge.
+    public bool RepairBtPhases { get; set; } = true;
+
+    // Caps the target of the regulators (EQRE.TEN_REG, pu) registered above it; null = as registered. Copel
+    // registers 1.1, which keeps the MT above 1.05 pu with no GD.
+    public double? MaxRegulatorTargetPu { get; set; }
+
     // Writes buscoords.csv (gerCoord).
     public bool WriteBusCoords { get; set; } = true;
 }

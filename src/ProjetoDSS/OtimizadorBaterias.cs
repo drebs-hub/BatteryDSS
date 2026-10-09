@@ -118,7 +118,9 @@ public class OtimizadorBaterias
         }
 
         if (TempoEsgotado()) Console.WriteLine($"   (limite de {Config.TempoMaxMin:F0} min atingido; usando a melhor solução até aqui)");
-        Console.WriteLine($"   {avaliacoes} simulações + {triagens} triagens (simulações: {tempoSimulacao.Elapsed.TotalSeconds:F0} s, triagem: {tempoTriagem.Elapsed.TotalSeconds:F0} s) em {relogio.Elapsed.TotalSeconds:F0} s");
+        Console.WriteLine($"   {avaliacoes} simulações + {triagens} triagens " +
+                          $"(simulações: {tempoSimulacao.Elapsed.TotalSeconds:F0} s, triagem: {tempoTriagem.Elapsed.TotalSeconds:F0} s) " +
+                          $"em {relogio.Elapsed.TotalSeconds:F0} s");
 
         return incumbente is not null
             ? new Solucao(nome, Ordenar(incumbente), resIncumbente!, true)

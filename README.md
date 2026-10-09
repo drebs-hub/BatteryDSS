@@ -25,6 +25,22 @@ dotnet run --project src/ProjetoDSS -- <BDGD.gdb.zip> --alimentador <COD_ID>   (
 dia típico e mês da BDGD etc.). `src/ProjetoDSS/catalogo_baterias.csv` é um exemplo de catálogo
 para `--catalogo`.
 
+Na BDGD, o cadastro de fases nem sempre é coerente (ramal numa fase que o trecho de BT não tem,
+consumidor fase-neutro em ramal sem neutro, regulador com ligações diferentes em cada lado...). Isso
+deixa condutores soltos no OpenDSS e o fluxo de potência não converge. A conversão corrige esses
+casos e avisa quantos elementos ajustou; `--sem-ajuste-fases` gera o modelo sem o ajuste da BT
+(igual ao bdgd2opendss). A lista completa das correções está no início de
+`src/Bdgd/OpenDss/OpenDssExporter.cs`.
+
+Dois cuidados com redes reais:
+
+- **Subtensão crítica já sem GD** (PRODIST: < 0,87 pu na BT, < 0,90 pu na MT) pede obra na rede, não
+  bateria. Essas barras ficam fora do que a otimização precisa resolver: só não podem piorar.
+  `--resolver-subtensao-critica` faz o programa tentar resolvê-las também.
+- **Alvo dos reguladores:** algumas distribuidoras cadastram `TEN_REG` alto (a Copel usa 1,1), e a MT
+  fica acima de 1,05 pu sem nenhuma GD. `--vreg-max 1.03` limita o alvo só dos reguladores
+  cadastrados acima desse valor; a conversão avisa quando encontra esse caso.
+
 Os resultados ficam em `saida/<circuito ou alimentador>/`: comparações em CSV (abrem no Excel),
 gráficos de perfil de tensão em HTML, a lista de baterias escolhidas e, para a BDGD, o circuito
 convertido em `dss/`.
@@ -42,6 +58,11 @@ src/ProjetoDSS/        o programa
   GraficoPerfil.cs       gráfico HTML do perfil de tensão
   ConversaoBdgd.cs       entrada pela BDGD
 src/Bdgd/              leitura da BDGD (GDAL) e conversão de alimentadores para OpenDSS
+  OpenDss/OpenDssExporter.cs           fluxo da conversão e leitura das tabelas
+  OpenDss/OpenDssExporter.Topology.cs  elementos isolados, tensões da MT, entradas do ajuste de fases
+  OpenDss/OpenDssExporter.Elements.cs  texto OpenDSS de cada elemento
+  OpenDss/BtPhaseRepair.cs             ajuste das fases da BT inconsistentes no cadastro
+  OpenDss/BdgdCodes.cs, DayTypes.cs    tabelas de códigos da BDGD e contagem de dias úteis/sábados/domingos
 tests/Bdgd.Tests/      testes do conversor (dotnet test)
 ```
 
