@@ -9,6 +9,19 @@ public static class Config
     public static string CaminhoDss { get; set; } = "";
     public static string PastaSaida { get; set; } = "";
 
+    // ---------- Entrada pela BDGD (ANEEL) ----------
+    // Se o arquivo informado for uma BDGD (pasta .gdb ou o .zip baixado da ANEEL), o alimentador é
+    // convertido para .dss (metodologia do ProgGeoPerdas, porte do bdgd2opendss) e o master do dia
+    // típico escolhido vira o CaminhoDss.
+    public static string? CaminhoBdgd { get; set; }
+    public static string? Alimentador { get; set; }
+    public static string TipoDia { get; set; } = "DU";       // DU (dia útil), SA (sábado) ou DO (domingo/feriado)
+    public static int Mes { get; set; } = 1;
+    public static bool IncluirGdBdgd { get; set; }           // a GD que já existe na BDGD entra no caso "sem GD"
+
+    // Elementos desligados logo após compilar (ex.: "Line.RBT_10800"): dado ruim da BDGD que impede a convergência
+    public static string[] ElementosDesativados { get; set; } = [];
+
     // PRODIST Módulo 8, faixa adequada: 0,93–1,05 pu na média tensão (1 kV < V < 69 kV) e
     // ~0,92–1,05 pu na baixa tensão (ex.: 220/127 V -> 202–231 V). O limite inferior é escolhido
     // pela tensão de base de cada barra, a menos que --vmin force um valor único.
@@ -67,6 +80,14 @@ public static class Config
     // limite de tempo ou ao fim das iterações.
     public static int MaxBaterias { get; set; } = 0;              // 0 = sem limite
     public static int CandidatasPorPasso { get; set; } = 30;      // barras avaliadas por passo (após a triagem)
+
+    // PRIORIZAÇÃO (para simular menos): a triagem ordena as barras pela sensibilidade da tensão
+    // (dV/dP e dV/dQ medidas por perturbação, como em Saini 2022 / Stecca 2020b) e, dentro de cada
+    // modelo, o teste para depois de 'Paciencia' barras seguidas sem melhorar a melhor nota.
+    public static int Paciencia { get; set; } = 4;                // 0 = testa todas as barras da lista
+    // Sensibilidade ponderada no tempo: usa as N piores horas de sobretensão e as N piores de
+    // subtensão, cada uma com peso proporcional à violação naquela hora.
+    public static int HorasSensibilidade { get; set; } = 3;
     public static int IteracoesLns { get; set; } = 15;            // reconstruções parciais (fuga de ótimo local)
     public static double TempoMaxMin { get; set; } = 15;          // limite de tempo da otimização
     public static int Semente { get; set; } = 1;                  // semente aleatória (resultado reproduzível)
@@ -84,10 +105,21 @@ public static class Config
 
     public const string Uso = """
         Uso: ProjetoDSS <arquivo.dss> [opções]
-           (pelo dotnet: dotnet run -- <arquivo.dss> [opções])
+             ProjetoDSS <BDGD.gdb | BDGD.gdb.zip> --alimentador <COD_ID> [opções]
+           (pelo dotnet, na raiz do repositório: dotnet run --project src/ProjetoDSS -- <arquivo> [opções])
 
         O arquivo deve ser o .dss "mestre" do circuito (o que define o circuit, as cargas e o
         Set VoltageBases). Sem argumentos, o caminho é pedido no terminal.
+
+        BDGD da ANEEL (pasta .gdb ou o .zip baixado dos Dados Abertos): o alimentador é convertido
+        para .dss (metodologia de perdas técnicas da ANEEL, como no bdgd2opendss) em <saída>\dss e
+        a análise roda sobre o master do dia típico escolhido.
+          --alimentador <COD_ID>   alimentador (CTMT.COD_ID); sem ele, lista os alimentadores da BDGD
+          --dia <DU|SA|DO>         dia típico: útil, sábado ou domingo/feriado (padrão DU)
+          --mes <1-12>             mês da energia das cargas (padrão 1)
+          --gd-bdgd                inclui a GD já existente na BDGD no caso "sem GD" (padrão: não inclui)
+          --desativar <e1,e2,...>  elementos desligados após compilar (ex.: Line.RBT_123), para contornar
+                                   dado ruim que impede a convergência (vale também para um .dss qualquer)
 
         Opções:
           --saida <pasta>          pasta dos resultados (padrão: saida\<nome do arquivo>)
@@ -104,6 +136,9 @@ public static class Config
         Otimizador (1º menor custo, 2º menos baterias):
           --tempo-max <min>        limite de tempo da otimização (padrão 15)
           --candidatas <n>         barras avaliadas a cada passo, escolhidas pela triagem (padrão 30)
+          --paciencia <n>          barras seguidas sem melhora antes de parar de testar um modelo,
+                                   na ordem da sensibilidade (padrão 4; 0 = testa todas)
+          --horas-sensibilidade <n> piores horas de sobre e de subtensão usadas na triagem (padrão 3)
           --iteracoes <n>          reconstruções parciais para escapar de ótimos locais (padrão 15)
           --max-baterias <n>       limite de baterias (padrão 0 = sem limite)
           --semente <n>            semente aleatória (padrão 1)
@@ -133,6 +168,8 @@ public static class Config
                     case "--folga": ToleranciaPioraPu = Numero(Valor(), a); break;
                     case "--tempo-max": TempoMaxMin = Numero(Valor(), a); break;
                     case "--candidatas": CandidatasPorPasso = (int)Numero(Valor(), a); break;
+                    case "--paciencia": Paciencia = (int)Numero(Valor(), a); break;
+                    case "--horas-sensibilidade": HorasSensibilidade = Math.Max(1, (int)Numero(Valor(), a)); break;
                     case "--iteracoes": IteracoesLns = (int)Numero(Valor(), a); break;
                     case "--semente": Semente = (int)Numero(Valor(), a); break;
                     case "--sem-voltvar": VoltVar = false; break;
@@ -140,6 +177,21 @@ public static class Config
                     case "--max-baterias": MaxBaterias = (int)Numero(Valor(), a); break;
                     case "--multiplicador": MultiplicadorGdEtapa3 = Numero(Valor(), a); break;
                     case "--catalogo": Catalogo = LerCatalogo(Valor()); break;
+                    case "--alimentador": Alimentador = Valor(); break;
+                    case "--dia":
+                        TipoDia = Valor().ToUpperInvariant();
+                        if (TipoDia is not ("DU" or "SA" or "DO")) throw new ArgumentException("--dia deve ser DU, SA ou DO.");
+                        break;
+                    case "--mes":
+                        Mes = (int)Numero(Valor(), a);
+                        if (Mes is < 1 or > 12) throw new ArgumentException("--mes deve estar entre 1 e 12.");
+                        break;
+                    case "--gd-bdgd": IncluirGdBdgd = true; break;
+                    case "--desativar":
+                        ElementosDesativados = Valor().Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                        if (ElementosDesativados.Any(e => !e.Contains('.')))
+                            throw new ArgumentException("--desativar espera Classe.Nome (ex.: Line.RBT_123).");
+                        break;
                     case "--ignorar":
                         string v = Valor();
                         BarrasIgnoradasUsuario = v.Equals("nenhuma", StringComparison.OrdinalIgnoreCase) ? []
@@ -157,20 +209,31 @@ public static class Config
             if (arquivo is null)
             {
                 if (Console.IsInputRedirected) throw new ArgumentException("Informe o arquivo .dss.");
-                Console.Write("Caminho do arquivo .dss: ");
+                Console.Write("Caminho do arquivo .dss (ou da BDGD .gdb/.zip): ");
                 arquivo = Console.ReadLine()?.Trim().Trim('"');
                 if (string.IsNullOrEmpty(arquivo)) throw new ArgumentException("Nenhum arquivo informado.");
             }
 
-            CaminhoDss = Path.GetFullPath(arquivo);
-            if (!File.Exists(CaminhoDss)) throw new ArgumentException($"Arquivo não encontrado: {CaminhoDss}");
+            string caminho = Path.GetFullPath(arquivo.TrimEnd('\\', '/'));
+            if (Directory.Exists(caminho) || caminho.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!Directory.Exists(caminho) && !File.Exists(caminho)) throw new ArgumentException($"Arquivo não encontrado: {caminho}");
+                CaminhoBdgd = caminho;   // o CaminhoDss sai da conversão (ConversaoBdgd)
+            }
+            else
+            {
+                CaminhoDss = caminho;
+                if (!File.Exists(CaminhoDss)) throw new ArgumentException($"Arquivo não encontrado: {CaminhoDss}");
+                if (Alimentador is not null) throw new ArgumentException("--alimentador só vale para uma BDGD (.gdb ou .zip).");
+            }
             if (LimiteInferiorPu >= LimiteSuperiorPu) throw new ArgumentException("--vmin deve ser menor que --vmax.");
             if (PassoFator <= 0) throw new ArgumentException("--passo deve ser positivo.");
             if (ToleranciaPioraPu < 0) throw new ArgumentException("--folga não pode ser negativa.");
             if (MultiplicadorGdEtapa3 < 1) throw new ArgumentException("--multiplicador deve ser >= 1.");
 
             if (PastaSaida == "")
-                PastaSaida = Path.GetFullPath(Path.Combine("saida", Path.GetFileNameWithoutExtension(CaminhoDss)));
+                PastaSaida = Path.GetFullPath(Path.Combine("saida",
+                    CaminhoBdgd is null ? Path.GetFileNameWithoutExtension(CaminhoDss) : Alimentador ?? "bdgd"));
             return true;
         }
         catch (Exception e) when (e is ArgumentException or FormatException or IOException)

@@ -2,6 +2,21 @@ using ProjetoDSS;
 
 if (!Config.CarregarArgumentos(args)) return 1;
 
+// BDGD: converte o alimentador para .dss antes de tudo
+if (Config.CaminhoBdgd is not null)
+{
+    try
+    {
+        if (!ConversaoBdgd.Executar()) return 1;
+    }
+    catch (Exception e) when (e is InvalidOperationException or ArgumentException or IOException or ApplicationException)
+    {
+        Console.WriteLine($"\nErro ao converter a BDGD: {e.Message}");
+        return 1;
+    }
+    Console.WriteLine();
+}
+
 Console.WriteLine($"Circuito: {Config.CaminhoDss}");
 Console.WriteLine($"Saída:    {Config.PastaSaida}");
 Console.WriteLine(Config.VminUsuario
@@ -46,19 +61,21 @@ int Executar()
     // ---------- ETAPA 1: CASO BASE (SEM GD) ----------
     var casoBase = sim.SimularDia(0);
 
-    if (casoBase.Violou)
+    // Barras que já estão acima do limite, ou a menos de 'folga' dele, SEM GD: qualquer ruído de tap
+    // já contaria como "quebra", então o limite delas passa a ser a tensão do caso base + folga
+    double limiteFolga = Config.LimiteSuperiorPu - Config.ToleranciaPioraPu;
+    var noLimite = casoBase.VMaxBarra.Where(p => !Config.BarrasIgnoradas.Contains(p.Key) && p.Value > limiteFolga).ToList();
+    if (noLimite.Count > 0)
     {
-        Console.WriteLine($"\nAVISO: sem nenhuma GD, há barras acima de {Config.LimiteSuperiorPu:F3} pu:");
+        Console.WriteLine($"\nAVISO: sem nenhuma GD, há barras acima de {Config.LimiteSuperiorPu:F3} pu ou a menos de {Config.ToleranciaPioraPu} pu dele:");
         var reguladas = sim.BarrasReguladas();
         var ignoradas = Config.BarrasIgnoradas.ToList();
 
-        foreach (var (barra, v) in casoBase.VMaxBarra)
+        foreach (var (barra, v) in noLimite)
         {
-            if (Config.BarrasIgnoradas.Contains(barra) || v <= Config.LimiteSuperiorPu) continue;
-
-            // Saída de regulador: a tensão é definida pelo ajuste do regulador (vreg, R, X), não pela GD,
-            // e nenhuma bateria muda isso -> fica fora do critério (só se o usuário não fixou --ignorar)
-            if (Config.BarrasIgnoradasUsuario is null && reguladas.TryGetValue(barra, out var controle))
+            // Saída de regulador ACIMA do limite: a tensão é definida pelo ajuste do regulador (vreg, R, X),
+            // não pela GD, e nenhuma bateria muda isso -> fica fora do critério (se o usuário não fixou --ignorar)
+            if (v > Config.LimiteSuperiorPu && Config.BarrasIgnoradasUsuario is null && reguladas.TryGetValue(barra, out var controle))
             {
                 ignoradas.Add(barra);
                 Console.WriteLine($"  {barra}: {v:F4} pu  -> saída do regulador {controle}; fica fora do critério (revise o ajuste dele no .dss)");
@@ -76,7 +93,7 @@ int Executar()
 
     // ---------- ETAPA 2a: AUMENTAR A GD ATÉ VIOLAR O LIMITE (varredura grossa) ----------
     Console.WriteLine("\n===== VARREDURA DE PENETRAÇÃO DE GD =====");
-    var varredura = new List<ResultadoDia> { casoBase };
+    List<ResultadoDia> varredura = [casoBase];
     ResultadoDia ultimoOk = casoBase;
     ResultadoDia? violacao = null;
 
@@ -148,7 +165,7 @@ int Executar()
 
     // Objetivo: resolver sobretensão E subtensão com o menor custo (e, empatando, menos baterias)
     var solucao = otimizador.Resolver("Sobretensão + subtensão", exigirSubtensao: true, cenario);
-    var solucoes = new List<OtimizadorBaterias.Solucao> { solucao };
+    List<OtimizadorBaterias.Solucao> solucoes = [solucao];
 
     // Se o catálogo não consegue resolver as duas, mostra também a solução mais barata que resolve
     // a sobretensão sem piorar a subtensão (para não sair sem nenhuma resposta útil)

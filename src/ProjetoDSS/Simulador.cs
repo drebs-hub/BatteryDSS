@@ -1,4 +1,4 @@
-﻿using dss_sharp;
+using dss_sharp;
 
 namespace ProjetoDSS;
 
@@ -25,6 +25,8 @@ public class Simulador
         dss.Text.Command = $"Compile \"{Config.CaminhoDss}\"";
         dss.Text.Command = "Set MaxControlIter=100";   // reguladores em cascata podem precisar de mais que o padrão
         dss.Text.Command = "Set MaxIterations=100";    // circuitos grandes (milhares de barras) passam das 15 iterações padrão
+        foreach (var elemento in Config.ElementosDesativados)
+            dss.Text.Command = $"Disable {elemento}";
         AdicionarMedidor();
         nomesBaterias.Clear();
         if (baterias is { Count: > 0 }) AdicionarBaterias(baterias);
@@ -34,11 +36,11 @@ public class Simulador
 
         var circ = dss.ActiveCircuit;
         var cargas = circ.Loads;
-        var lista = new List<(string nome, string bus, int fases, double kv, double kw)>();
+        var lista = new List<(string nome, string bus, int fases, bool delta, double kv, double kw)>();
 
         for (int i = cargas.First; i != 0; i = cargas.Next)
             lista.Add((cargas.Name, circ.ActiveCktElement.BusNames[0],
-                       circ.ActiveCktElement.NumPhases, cargas.kV, cargas.kW));
+                       circ.ActiveCktElement.NumPhases, cargas.IsDelta, cargas.kV, cargas.kW));
 
         double totalKw = 0;
         foreach (var gd in lista.Where(c => c.kw > 0))
@@ -46,9 +48,26 @@ public class Simulador
             double pmpp = gd.kw * fator;
             double kva = pmpp * 1.1;
             totalKw += pmpp;
-            Cmd($"New PVSystem.GD_{gd.nome} phases={gd.fases} bus1={gd.bus} kV={gd.kv} kVA={kva:F2} Pmpp={pmpp:F2} irradiance=1 daily=CurvaSolar");
+            Cmd($"New PVSystem.GD_{gd.nome} phases={gd.fases} {BusDoPv(gd.bus, gd.fases, gd.delta)} kV={gd.kv} kVA={kva:F4} Pmpp={pmpp:F4} irradiance=1 daily=CurvaSolar");
         }
         return totalKw;
+    }
+
+    // O PV fica nos mesmos nós da carga, em estrela (padrão do OpenDSS). A exceção é a carga delta
+    // com o nó de neutro explícito, como a BDGD escreve os consumidores trifásicos ("barra.1.2.3.4",
+    // o OpenDSS ignora o 4 numa carga delta): em estrela, o PV usaria esse nó 4 como neutro. Na MT ele
+    // fica solto e a solução degenera (a subestação passa a entregar 0 kW); na BT o neutro é aterrado
+    // por um reator de 15 ohm, e um PV aterrado direto distorce as tensões fase-terra. Nesse caso o PV
+    // vai em delta, só nas fases, como a própria carga.
+    static string BusDoPv(string bus, int fases, bool delta)
+    {
+        var partes = bus.Split('.');
+        if (!delta || !partes.Skip(1).Any(n => int.TryParse(n, out int no) && no > 3)) return $"bus1={bus}";
+        var nosFase = partes.Skip(1).Where(n => n is "1" or "2" or "3").ToArray();
+        int esperados = fases == 1 ? 2 : fases;
+        return nosFase.Length == esperados
+            ? $"bus1={string.Join('.', partes.Take(1).Concat(nosFase))} conn=delta"
+            : $"bus1={bus}";
     }
 
     // Storage trifásico em modo "follow": segue a curva do Despacho (negativo = carrega, positivo = descarrega).
@@ -215,8 +234,7 @@ public class Simulador
         double kwGd = MontarCircuito(fator, baterias);
         var circ = dss.ActiveCircuit;
 
-        dss.Text.Command = "Set Mode=Daily Number=1 StepSize=1h";
-        dss.Text.Command = "Set Hour=0";
+        IniciarDia();
 
         var vMaxBarra = new Dictionary<string, double>();
         var vMinBarra = new Dictionary<string, double>();
@@ -224,6 +242,7 @@ public class Simulador
         double vMax = double.MinValue, vMin = double.MaxValue;
         string noMax = "", noMin = "";
         int horaMax = 0, horaMin = 0;
+        MapaNos? mapa = null;
 
         for (int passo = 1; passo <= pararNaHora; passo++)
         {
@@ -234,21 +253,23 @@ public class Simulador
                 throw new NaoConvergiuException($"{e.Message} (fator={fator:F4}, hora={passo})");
             }
             if (!circ.Solution.Converged)
-                throw new NaoConvergiuException($"Não convergiu (fator={fator:F4}, hora={passo})");
+                throw new NaoConvergiuException($"Não convergiu (fator={fator:F4}, hora={passo}){NoSuspeito()}");
 
             int hora = circ.Solution.Hour;
-            string[] nos = circ.AllNodeNames;
+            mapa ??= new MapaNos(circ.AllNodeNames);   // a lista de nós não muda durante o dia
+            string[] nos = mapa.Nomes;
             double[] pu = circ.AllBusVmagPu;
             double vMaxHora = double.MinValue, vMinHora = double.MaxValue;
-            var med = Medir(nos, pu);
+            var med = mapa.Medir(pu);
 
             for (int k = 0; k < nos.Length; k++)
             {
-                string barra = NomeBarra(nos[k]);
+                if (mapa.Neutro[k]) continue;
+                string barra = mapa.Barras[k];
                 vMaxBarra[barra] = Math.Max(vMaxBarra.GetValueOrDefault(barra, double.MinValue), pu[k]);
                 vMinBarra[barra] = Math.Min(vMinBarra.GetValueOrDefault(barra, double.MaxValue), pu[k]);
 
-                if (Config.BarrasIgnoradas.Contains(barra) || pu[k] <= 0) continue;
+                if (!mapa.Usar[k] || pu[k] <= 0) continue;
 
                 vMaxHora = Math.Max(vMaxHora, pu[k]);
                 vMinHora = Math.Min(vMinHora, pu[k]);
@@ -282,72 +303,168 @@ public class Simulador
         };
     }
 
-    // Violações de tensão no estado atual, nó a nó, com os limites de cada barra (PRODIST BT/MT,
-    // relaxação do caso base). Nós desenergizados (0 pu, ex.: atrás de chave aberta) não contam.
-    static (double ExcSup, double ExcInf, double SomaSup, double SomaInf) Medir(string[] nos, double[] pu)
+    // Na divergência, o nó com a maior tensão costuma ser onde o modelo está mal condicionado
+    // (na BDGD, um ramal ou consumidor com dado problemático): aponta para ele e para --desativar
+    string NoSuspeito()
     {
-        double excSup = double.MinValue, excInf = double.MinValue, somaSup = 0, somaInf = 0;
-        for (int k = 0; k < nos.Length; k++)
-        {
-            string barra = NomeBarra(nos[k]);
-            if (pu[k] <= 0 || Config.BarrasIgnoradas.Contains(barra)) continue;
-            double sup = pu[k] - Config.LimiteSuperior(barra);
-            double inf = Config.LimiteInferior(barra) - pu[k];
-            excSup = Math.Max(excSup, sup);
-            excInf = Math.Max(excInf, inf);
-            if (sup > 0) somaSup += sup;
-            if (inf > 0) somaInf += inf;
-        }
-        return (excSup, excInf, somaSup, somaInf);
+        var circ = dss.ActiveCircuit;
+        double[] pu = circ.AllBusVmagPu;
+        if (pu.Length == 0) return "";
+        int k = Array.IndexOf(pu, pu.Max());
+        if (pu[k] < 1.5) return "";
+        return $". Nó com tensão absurda: {circ.AllNodeNames[k]} ({pu[k]:G4} pu); verifique os elementos ligados " +
+               "a essa barra no .dss e, se for dado ruim, desligue-os com --desativar <Classe.Nome,...>";
     }
 
-    // TRIAGEM das barras candidatas: em vez de simular 24 h para cada barra e modelo, coloca uma
-    // pequena carga de teste ("sonda") em cada candidata, resolve só a hora crítica (com os taps
-    // congelados) e mede quanto a violação somada da rede diminui.
-    //  - hora de pior sobretensão: a sonda ABSORVE kW (e kvar, se volt-var), como a bateria carregando;
-    //  - hora de pior subtensão: a sonda INJETA kW (e kvar), como a bateria descarregando.
-    // Pontuação da barra = soma das reduções relativas (0 a 1 em cada hora). Barras com pontuação
-    // alta são as que mais aliviam a violação por kW, e só elas vão para a avaliação completa.
-    public Dictionary<string, double> Triagem(double fator, IReadOnlyList<Bateria> baterias, ResultadoDia r,
-                                              IReadOnlyList<string> candidatas, double kwSonda)
+    // Modo diário em passos de 1 h, a partir da hora 0 (cada Solve avança uma hora)
+    void IniciarDia()
     {
-        var pontos = candidatas.ToDictionary(c => c, _ => 0.0);
-        var horas = new List<(int hora, bool sobre)>();
-        var hSup = r.Horas.Where(h => h.SomaExcSup > 0).MaxBy(h => h.SomaExcSup);
-        var hInf = r.Horas.Where(h => h.SomaExcInf > 0).MaxBy(h => h.SomaExcInf);
-        if (hSup is not null) horas.Add((hSup.Hora, true));
-        if (hInf is not null) horas.Add((hInf.Hora, false));
+        dss.Text.Command = "Set Mode=Daily Number=1 StepSize=1h";
+        dss.Text.Command = "Set Hour=0";
+    }
 
-        var circ = dss.ActiveCircuit;
-        double kvarSonda = Config.VoltVar ? kwSonda : 0;
-        foreach (var (hora, sobre) in horas)
+    // Limites de cada nó, calculados UMA vez por lista de nós (o nome da barra, se ela é ignorada e os
+    // limites PRODIST/caso base). Medir passa a ser só um laço sobre as tensões: em redes com milhares
+    // de nós, isso pesa, porque a triagem mede a rede inteira a cada sonda.
+    sealed class MapaNos
+    {
+        public readonly string[] Nomes, Barras;
+        public readonly double[] Sup, Inf;
+        public readonly bool[] Usar, Neutro;
+
+        public MapaNos(string[] nomes)
         {
-            SimularDia(fator, baterias, pararNaHora: hora);
-            dss.Text.Command = "Set ControlMode=OFF";   // congela taps: mede só o efeito elétrico local
-            var m0 = Medir(circ.AllNodeNames, circ.AllBusVmagPu);
-            double e0 = sobre ? m0.SomaSup : m0.SomaInf;
-            if (e0 <= 0) continue;
-
-            string elemento = sobre ? "Load.Sonda" : "Generator.Sonda";
-            bool criado = false;
-            foreach (var barra in candidatas)
+            Nomes = nomes;
+            int n = nomes.Length;
+            Barras = new string[n]; Sup = new double[n]; Inf = new double[n]; Usar = new bool[n]; Neutro = new bool[n];
+            var ignoradas = new HashSet<string>(Config.BarrasIgnoradas);
+            for (int k = 0; k < n; k++)
             {
-                double kv = Config.KvBaseLL.GetValueOrDefault(barra);
-                if (kv <= 0) continue;
-                if (!criado)
-                {
-                    Cmd($"New {elemento} phases=3 conn=delta bus1={barra} kV={kv:F4} kW={kwSonda} kvar={kvarSonda} model=1 vminpu=0.5 vmaxpu=1.5");
-                    criado = true;
-                }
-                else Cmd($"{elemento}.bus1={barra} kV={kv:F4}");
-
-                try { circ.Solution.SolveNoControl(); }
-                catch { continue; }
-                if (!circ.Solution.Converged) continue;
-
-                var m = Medir(circ.AllNodeNames, circ.AllBusVmagPu);
-                pontos[barra] += (e0 - (sobre ? m.SomaSup : m.SomaInf)) / e0;
+                string barra = NomeBarra(nomes[k]);
+                Barras[k] = barra;
+                Neutro[k] = EhNeutro(nomes[k]);
+                Usar[k] = !ignoradas.Contains(barra) && !Neutro[k];
+                Sup[k] = Config.LimiteSuperior(barra);
+                Inf[k] = Config.LimiteInferior(barra);
             }
+        }
+
+        // Violações de tensão no estado atual, nó a nó. Nós desenergizados (0 pu, ex.: atrás de chave
+        // aberta) não contam.
+        public (double ExcSup, double ExcInf, double SomaSup, double SomaInf) Medir(double[] pu)
+        {
+            double excSup = double.MinValue, excInf = double.MinValue, somaSup = 0, somaInf = 0;
+            for (int k = 0; k < pu.Length; k++)
+            {
+                if (!Usar[k] || pu[k] <= 0) continue;
+                double sup = pu[k] - Sup[k];
+                double inf = Inf[k] - pu[k];
+                if (sup > excSup) excSup = sup;
+                if (inf > excInf) excInf = inf;
+                if (sup > 0) somaSup += sup;
+                if (inf > 0) somaInf += inf;
+            }
+            return (excSup, excInf, somaSup, somaInf);
+        }
+    }
+
+    // TRIAGEM das barras candidatas (sensibilidade por perturbação): em vez de simular 24 h para cada
+    // barra e modelo, coloca uma pequena carga de teste ("sonda") em cada candidata, resolve só as horas
+    // críticas (com os controles congelados) e mede quanto a violação somada da rede diminui.
+    //  - horas de sobretensão: a sonda ABSORVE kW (e kvar, se volt-var), como a bateria carregando;
+    //  - horas de subtensão:   a sonda INJETA kW (e kvar), como a bateria descarregando.
+    // Só os nós que violam entram na soma (como a "pontuação por nós críticos" de Babacan 2016).
+    //
+    // Sensibilidade ponderada no tempo (ideia de matriz de sensibilidade com peso temporal): usa as
+    // N piores horas de cada tipo, com peso = violação daquela hora / violação das N horas. Cada tipo
+    // soma no máximo 1, então sobre e subtensão pesam igual. Nota final da barra: 0 a 2.
+    //
+    // Custo: todas as horas são medidas numa ÚNICA passada do dia (as sondas não alteram o estado das
+    // baterias nem os taps). Em redes grandes, as horas extras só são medidas nas barras mais promissoras
+    // da pior hora, para a triagem não ficar mais cara.
+    public Dictionary<string, double> Triagem(double fator, IReadOnlyList<Bateria> baterias, ResultadoDia r,
+                                              IReadOnlyList<string> candidatas, double kwSonda, int manter)
+    {
+        var horas = new List<(int hora, bool sobre, double peso, bool pior)>();
+        foreach (bool sobre in new[] { true, false })
+        {
+            var piores = r.Horas.Select(h => (h.Hora, exc: sobre ? h.SomaExcSup : h.SomaExcInf))
+                                .Where(x => x.exc > 0).OrderByDescending(x => x.exc)
+                                .Take(Config.HorasSensibilidade).ToList();
+            double total = piores.Sum(x => x.exc);
+            for (int i = 0; i < piores.Count; i++)
+                horas.Add((piores[i].Hora, sobre, piores[i].exc / total, i == 0));
+        }
+
+        // Circuito pequeno: todas as horas em todas as barras, numa passada
+        if (candidatas.Count <= 2 * manter)
+            return SondarHoras(fator, baterias, horas.Select(h => (h.hora, h.sobre, h.peso)).ToList(), candidatas, kwSonda);
+
+        // Circuito grande: 1ª passada só na pior hora de cada tipo (todas as barras);
+        // 2ª passada nas demais horas, só nas 2 x 'manter' barras melhores da 1ª
+        var etapa1 = SondarHoras(fator, baterias, horas.Where(h => h.pior).Select(h => (h.hora, h.sobre, h.peso)).ToList(), candidatas, kwSonda);
+        var resto = horas.Where(h => !h.pior).Select(h => (h.hora, h.sobre, h.peso)).ToList();
+        if (resto.Count == 0) return etapa1;
+        var melhores = etapa1.OrderByDescending(p => p.Value).Take(2 * manter).Select(p => p.Key).ToList();
+        foreach (var (barra, nota) in SondarHoras(fator, baterias, resto, melhores, kwSonda))
+            etapa1[barra] += nota;
+        return etapa1;
+    }
+
+    // Uma passada do dia: nas horas pedidas, congela os controles, passa a sonda por cada barra e
+    // acumula peso x (redução relativa da violação). Depois desliga a sonda e segue o dia normalmente.
+    Dictionary<string, double> SondarHoras(double fator, IReadOnlyList<Bateria> baterias,
+                                           List<(int hora, bool sobre, double peso)> horas,
+                                           IReadOnlyList<string> barras, double kwSonda)
+    {
+        var pontos = barras.ToDictionary(b => b, _ => 0.0);
+        if (horas.Count == 0 || barras.Count == 0) return pontos;
+
+        MontarCircuito(fator, baterias);
+        var circ = dss.ActiveCircuit;
+        IniciarDia();
+        double kvarSonda = Config.VoltVar ? kwSonda : 0;
+        var criados = new HashSet<string>();
+        int ultima = horas.Max(h => h.hora);
+        MapaNos? mapa = null;
+
+        for (int passo = 1; passo <= ultima; passo++)
+        {
+            try { dss.Text.Command = "Solve"; }
+            catch (Exception e) { throw new NaoConvergiuException($"{e.Message} (triagem, hora={passo})"); }
+            int hora = circ.Solution.Hour;
+            var aqui = horas.Where(h => h.hora == hora).ToList();
+            if (aqui.Count == 0) continue;
+
+            int modoControle = circ.Solution.ControlMode;
+            dss.Text.Command = "Set ControlMode=OFF";   // congela taps e inversores: mede o efeito elétrico
+            mapa ??= new MapaNos(circ.AllNodeNames);    // a sonda fica em barras existentes: os nós não mudam
+            var m0 = mapa.Medir(circ.AllBusVmagPu);
+
+            foreach (var (_, sobre, peso) in aqui)
+            {
+                double e0 = sobre ? m0.SomaSup : m0.SomaInf;
+                if (e0 <= 0) continue;
+                string elemento = sobre ? "Load.Sonda" : "Generator.Sonda";
+                foreach (var barra in barras)
+                {
+                    double kv = Config.KvBaseLL.GetValueOrDefault(barra);
+                    if (kv <= 0) continue;
+                    if (criados.Add(elemento))
+                        Cmd($"New {elemento} phases=3 conn=delta bus1={barra} kV={kv:F4} kW={kwSonda} kvar={kvarSonda} model=1 vminpu=0.5 vmaxpu=1.5");
+                    else
+                        Cmd($"{elemento}.bus1={barra} kV={kv:F4} enabled=yes");
+
+                    try { circ.Solution.SolveNoControl(); }
+                    catch { continue; }
+                    if (!circ.Solution.Converged) continue;
+
+                    var m = mapa.Medir(circ.AllBusVmagPu);
+                    pontos[barra] += peso * (e0 - (sobre ? m.SomaSup : m.SomaInf)) / e0;
+                }
+                Cmd($"{elemento}.enabled=no");
+            }
+            circ.Solution.ControlMode = modoControle;
         }
         return pontos;
     }
@@ -420,10 +537,18 @@ public class Simulador
 
     public static string NomeBarra(string no) => no.Split('.')[0].ToLowerInvariant();
 
-    // "808.2" -> [2]; "800" (sem nós explícitos) -> [1, 2, 3]
+    // Nó de neutro: os modelos da BDGD (padrão ANEEL) trazem o neutro explícito no nó 4, aterrado por
+    // reator. A tensão dele fica perto de 0 pu e não é tensão de atendimento: fica fora do critério.
+    static bool EhNeutro(string no)
+    {
+        int ponto = no.LastIndexOf('.');
+        return ponto >= 0 && int.TryParse(no.AsSpan(ponto + 1), out int n) && n > 3;
+    }
+
+    // "808.2" -> [2]; "800" (sem nós explícitos) -> [1, 2, 3]; o neutro (nó 4 ou mais) não é fase
     static IEnumerable<int> FasesDoBus(string bus)
     {
-        var nos = bus.Split('.').Skip(1).Select(int.Parse).Where(n => n > 0).ToArray();
+        var nos = bus.Split('.').Skip(1).Select(int.Parse).Where(n => n is > 0 and <= 3).ToArray();
         return nos.Length > 0 ? nos : new[] { 1, 2, 3 };
     }
 }

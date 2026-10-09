@@ -7,13 +7,14 @@ namespace ProjetoDSS;
 //
 // Toda avaliação é uma simulação completa do dia no OpenDSS. O algoritmo tem três fases:
 //
-// 1) CONSTRUÇÃO (gulosa por custo-benefício): a cada passo, a triagem escolhe as barras mais
-//    promissoras; cada (barra, modelo) é simulada e pontuada por
+// 1) CONSTRUÇÃO (gulosa por custo-benefício): a cada passo, a triagem (sensibilidade por sonda, no
+//    Simulador) ordena as barras mais promissoras; cada (barra, modelo) é simulada e pontuada por
 //        redução da violação / custo do modelo   (pu·h evitados por real)
-//    e a melhor entra na solução, até ficar viável ou nada mais ajudar.
+//    e a melhor entra na solução, até ficar viável ou nada mais ajudar. Dentro de cada modelo, o
+//    teste para após Config.Paciencia barras seguidas sem melhorar a melhor nota.
 // 2) BUSCA LOCAL na melhor solução viável: remover, rebaixar de modelo, mudar de barra com
-//    modelo mais barato e fundir duas baterias em uma — aceita só se continuar viável e ficar
-//    mais barata (ou igual de custo com menos baterias).
+//    modelo mais barato, consolidar as baterias de uma barra num só modelo e fundir duas baterias
+//    em uma — aceita só se continuar viável e ficar mais barata (ou igual de custo com menos baterias).
 // 3) RECONSTRUÇÕES PARCIAIS (busca em vizinhança grande): remove algumas baterias ao acaso da melhor
 //    solução, reconstrói escolhendo aleatoriamente entre os 3 melhores custo-benefício e aplica a busca
 //    local de novo. Serve para escapar do ótimo local do guloso.
@@ -29,7 +30,6 @@ public class OtimizadorBaterias
     readonly Dictionary<string, ResultadoDia?> cache = new();
     readonly Dictionary<string, List<string>> cacheTriagem = new();
     readonly Random rnd = new(Config.Semente);
-    readonly Stopwatch relogio = new();
 
     // Requisito da solução em curso
     bool exigirSubtensao;
@@ -39,8 +39,14 @@ public class OtimizadorBaterias
     List<Bateria>? incumbente;
     ResultadoDia? resIncumbente;
 
-    public int Avaliacoes { get; private set; }
-    public int Triagens { get; private set; }
+    // Triagem parcial em redes grandes (veja Triar)
+    List<string>? conjuntoPromissor;
+    double excessoNaTriagemCompleta;
+
+    // Estatísticas de cada Resolver (o cache de simulações continua valendo entre eles)
+    int avaliacoes, triagens;
+    readonly Stopwatch relogio = new(), tempoTriagem = new(), tempoSimulacao = new();
+
     public IReadOnlyList<string> Candidatas => candidatas;
 
     public OtimizadorBaterias(Simulador sim, double fator)
@@ -53,8 +59,7 @@ public class OtimizadorBaterias
                               ? $" (a triagem escolhe {Config.CandidatasPorPasso} por passo)" : " (todas avaliadas a cada passo)"));
     }
 
-    public record Solucao(string Nome, List<Bateria> Baterias, ResultadoDia Resultado, bool Viavel,
-                          int Avaliacoes, TimeSpan Tempo)
+    public record Solucao(string Nome, List<Bateria> Baterias, ResultadoDia Resultado, bool Viavel)
     {
         public double Custo => Baterias.Sum(b => b.Modelo.Custo);
     }
@@ -66,8 +71,11 @@ public class OtimizadorBaterias
         tolSubtensao = exigirSubtensao ? 0 : Math.Max(0, cenario.ExcessoInf);
         incumbente = null;
         resIncumbente = null;
+        conjuntoPromissor = null;   // o objetivo pode ter mudado (com ou sem exigir a subtensão)
+        avaliacoes = triagens = 0;
         relogio.Restart();
-        int avaliacoesAntes = Avaliacoes;
+        tempoTriagem.Reset();
+        tempoSimulacao.Reset();
 
         Console.WriteLine($"\n===== OTIMIZAÇÃO: {nome} =====");
         Console.WriteLine($"Critério: 1º menor custo, 2º menos baterias | limite de tempo {Config.TempoMaxMin:F0} min");
@@ -110,11 +118,11 @@ public class OtimizadorBaterias
         }
 
         if (TempoEsgotado()) Console.WriteLine($"   (limite de {Config.TempoMaxMin:F0} min atingido; usando a melhor solução até aqui)");
-        Console.WriteLine($"   {Avaliacoes - avaliacoesAntes} simulações + {Triagens} triagens em {relogio.Elapsed.TotalSeconds:F0} s");
+        Console.WriteLine($"   {avaliacoes} simulações + {triagens} triagens (simulações: {tempoSimulacao.Elapsed.TotalSeconds:F0} s, triagem: {tempoTriagem.Elapsed.TotalSeconds:F0} s) em {relogio.Elapsed.TotalSeconds:F0} s");
 
         return incumbente is not null
-            ? new Solucao(nome, Ordenar(incumbente), resIncumbente!, true, Avaliacoes - avaliacoesAntes, relogio.Elapsed)
-            : new Solucao(nome, Ordenar(parcial), resParcial, false, Avaliacoes - avaliacoesAntes, relogio.Elapsed);
+            ? new Solucao(nome, Ordenar(incumbente), resIncumbente!, true)
+            : new Solucao(nome, Ordenar(parcial), resParcial, false);
     }
 
     // ---------- 1) Construção gulosa ----------
@@ -138,14 +146,25 @@ public class OtimizadorBaterias
                 // Poda: com este modelo a solução já custaria mais que a melhor conhecida
                 if (incumbente is not null && custoAtual + modelo.Custo >= Custo(incumbente)) { podado = true; break; }
 
+                // Barras na ordem da sensibilidade; para após 'Paciencia' barras seguidas sem
+                // superar a melhor nota deste modelo (a melhor costuma estar entre as primeiras)
+                double melhorDoModelo = 0;
+                int semMelhora = 0;
                 foreach (var barra in Triar(atual, resAtual))
                 {
                     if (TempoEsgotado()) break;
+                    if (Config.Paciencia > 0 && semMelhora >= Config.Paciencia) break;
                     var cand = new Bateria(barra, modelo);
                     var r = Avaliar([.. atual, cand]);
-                    if (r is null) continue;
-                    double ganho = e0 - Excesso(r);
-                    if (ganho > 1e-9) opcoes.Add((cand, r, ganho / modelo.Custo));
+                    double ganho = r is null ? 0 : e0 - Excesso(r);
+                    if (ganho > 1e-9) opcoes.Add((cand, r!, ganho / modelo.Custo));
+
+                    if (ganho > 1e-9 && ganho / modelo.Custo > melhorDoModelo)
+                    {
+                        melhorDoModelo = ganho / modelo.Custo;
+                        semMelhora = 0;
+                    }
+                    else semMelhora++;
                 }
             }
 
@@ -279,17 +298,42 @@ public class OtimizadorBaterias
 
     // ---------- Triagem ----------
 
-    // Barras a avaliar no próximo passo: todas, se forem poucas; senão as melhores da triagem por sonda
+    // Barras a avaliar no próximo passo, da mais para a menos promissora pela triagem por sonda
+    // (até Config.CandidatasPorPasso). A ORDEM importa: com a paciência, as últimas podem nem ser testadas.
+    // Sem paciência e com poucas candidatas, a triagem não muda nada e é pulada.
+    // A triagem é sempre refeita para o conjunto exato de baterias: reaproveitar a ordenação de um
+    // conjunto parecido foi testado e piorou as soluções (IEEE 34, 34 Mod2 e 8500), sem ganho de tempo.
+    //
+    // Em redes grandes (mais de 3 x CandidatasPorPasso barras), sondar todas as barras a cada triagem é a
+    // parte cara. Então só a triagem COMPLETA sonda todas; as seguintes sondam, de forma exata e no estado
+    // atual, apenas o "conjunto promissor" (as 3 x CandidatasPorPasso melhores da última completa). A
+    // triagem completa é refeita quando a violação cai abaixo da metade da que havia nela, porque o
+    // problema pode ter mudado de região (outra parte da rede passa a dominar).
     List<string> Triar(List<Bateria> atual, ResultadoDia resAtual)
     {
-        if (candidatas.Count <= Config.CandidatasPorPasso) return candidatas;
+        if (Config.Paciencia <= 0 && candidatas.Count <= Config.CandidatasPorPasso) return candidatas;
         string chave = Chave(atual);
         if (cacheTriagem.TryGetValue(chave, out var lista)) return lista;
 
-        Triagens++;
+        int tamanhoConjunto = 3 * Config.CandidatasPorPasso;
+        bool redeGrande = candidatas.Count > tamanhoConjunto;
+        double excesso = Excesso(resAtual);
+        bool completa = !redeGrande || conjuntoPromissor is null || excesso < 0.5 * excessoNaTriagemCompleta;
+        var sondadas = completa ? candidatas : conjuntoPromissor!;
+
+        triagens++;
         double kwSonda = catalogo[0].KW;
-        var pontos = sim.Triagem(fator, atual, resAtual, candidatas, kwSonda);
-        lista = pontos.OrderByDescending(p => p.Value).Take(Config.CandidatasPorPasso).Select(p => p.Key).ToList();
+        tempoTriagem.Start();
+        var pontos = sim.Triagem(fator, atual, resAtual, sondadas, kwSonda, Config.CandidatasPorPasso);
+        tempoTriagem.Stop();
+        var ordenadas = pontos.OrderByDescending(p => p.Value).Select(p => p.Key).ToList();
+
+        if (completa && redeGrande)
+        {
+            conjuntoPromissor = ordenadas.Take(tamanhoConjunto).ToList();
+            excessoNaTriagemCompleta = excesso;
+        }
+        lista = ordenadas.Take(Config.CandidatasPorPasso).ToList();
         return cacheTriagem[chave] = lista;
     }
 
@@ -301,10 +345,12 @@ public class OtimizadorBaterias
     {
         string chave = Chave(baterias);
         if (cache.TryGetValue(chave, out var r)) return r;
-        Avaliacoes++;
+        avaliacoes++;
         try
         {
-            r = sim.SimularDia(fator, baterias);
+            tempoSimulacao.Start();
+            try { r = sim.SimularDia(fator, baterias); }
+            finally { tempoSimulacao.Stop(); }
         }
         catch (NaoConvergiuException)
         {

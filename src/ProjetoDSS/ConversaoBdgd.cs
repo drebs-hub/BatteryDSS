@@ -1,0 +1,51 @@
+using System.IO.Compression;
+using Bdgd;
+using Bdgd.OpenDss;
+
+namespace ProjetoDSS;
+
+// Entrada pela BDGD: converte o alimentador pedido para .dss (Bdgd.OpenDss, porte do bdgd2opendss)
+// e aponta o Config.CaminhoDss para o master do dia típico escolhido.
+public static class ConversaoBdgd
+{
+    // Devolve false quando não há o que simular (só listou os alimentadores, ou houve erro)
+    public static bool Executar()
+    {
+        string caminho = Config.CaminhoBdgd!;
+        Console.WriteLine($"BDGD:     {caminho}");
+        using var gdb = BdgdGdb.Open(CaminhoGdal(caminho));
+        var exportador = new OpenDssExporter(gdb, new OpenDssExportOptions { IncludeDistributedGeneration = Config.IncluirGdBdgd },
+                                             Console.WriteLine);
+
+        var alimentadores = exportador.Feeders();
+        if (Config.Alimentador is null || !alimentadores.Contains(Config.Alimentador))
+        {
+            if (Config.Alimentador is not null) Console.WriteLine($"\nAlimentador \"{Config.Alimentador}\" não existe nesta BDGD.");
+            Console.WriteLine($"\nAlimentadores da BDGD ({alimentadores.Count}); escolha um com --alimentador <COD_ID>:");
+            foreach (var a in alimentadores.Order()) Console.WriteLine($"  {a}");
+            return false;
+        }
+
+        Console.WriteLine($"\n===== CONVERSÃO BDGD -> OpenDSS: alimentador {Config.Alimentador} =====");
+        var inicio = DateTime.Now;
+        var r = exportador.Export(Config.Alimentador, Path.Combine(Config.PastaSaida, "dss"));
+        Config.CaminhoDss = r.MasterPath(Config.TipoDia, Config.Mes);
+        Console.WriteLine($"Convertido em {(DateTime.Now - inicio).TotalSeconds:F1} s: {r.Loads} consumidores, " +
+                          $"{r.Warnings.Count} aviso(s); arquivos em {r.Folder}");
+        Console.WriteLine($"Dia típico: {Config.TipoDia} de {Config.Mes:00}/{r.Year} | GD existente da BDGD: " +
+                          (Config.IncluirGdBdgd ? "incluída" : "não incluída (use --gd-bdgd)"));
+        return true;
+    }
+
+    // O .zip dos Dados Abertos da ANEEL é lido direto, sem extrair: o GDAL abre "/vsizip/<zip>/<pasta .gdb>"
+    static string CaminhoGdal(string caminho)
+    {
+        if (Directory.Exists(caminho)) return caminho;
+        using var zip = ZipFile.OpenRead(caminho);
+        string? pasta = zip.Entries.Select(e => e.FullName.Replace('\\', '/'))
+            .Select(n => n.IndexOf(".gdb/", StringComparison.OrdinalIgnoreCase) is int i and >= 0 ? n[..(i + 4)] : null)
+            .FirstOrDefault(n => n is not null);
+        if (pasta is null) throw new InvalidDataException($"O .zip não contém uma pasta .gdb: {caminho}");
+        return $"/vsizip/{caminho.Replace('\\', '/')}/{pasta}";
+    }
+}

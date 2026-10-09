@@ -1,4 +1,4 @@
-﻿using System.Text;
+using System.Text;
 using System.Text.Json;
 
 namespace ProjetoDSS;
@@ -35,7 +35,8 @@ public static class GraficoPerfil
             }),
         };
 
-        string html = Modelo.Replace("__DADOS__", JsonSerializer.Serialize(dados));
+        // Quebras de linha sempre LF: o modelo é uma string do código-fonte, cujas quebras dependem do checkout
+        string html = Modelo.Replace("\r\n", "\n").Replace("__DADOS__", JsonSerializer.Serialize(dados));
         File.WriteAllText(caminho, html, new UTF8Encoding(false));
     }
 

@@ -1,4 +1,4 @@
-﻿using System.Globalization;
+using System.Globalization;
 using System.Text;
 
 namespace ProjetoDSS;
@@ -105,38 +105,51 @@ public static class Relatorios
         var csv = new StringBuilder("Solução;Viável;Barra;Modelo;kW;kWh;Custo (R$)\n");
         foreach (var s in solucoes)
         {
+            int largura = Math.Max(8, s.Baterias.Select(b => b.Barra.Length).DefaultIfEmpty(0).Max());
             Console.WriteLine($"\n===== SOLUÇÃO: {s.Nome} =====");
             Console.WriteLine(s.Viavel ? "Status: RESOLVIDO" : "Status: NÃO RESOLVIDO com o catálogo (abaixo, a melhor tentativa encontrada)");
-            Console.WriteLine($"{"Barra",-8} {"Modelo",-10} {"kW",7} {"kWh",7} {"Custo (R$)",14}");
+            Console.WriteLine($"{"Barra".PadRight(largura)} {"Modelo",-10} {"kW",7} {"kWh",7} {"Custo (R$)",14}");
             foreach (var b in s.Baterias)
             {
-                Console.WriteLine($"{b.Barra,-8} {b.Modelo.Id,-10} {b.Modelo.KW,7:F0} {b.Modelo.KWh,7:F0} {b.Modelo.Custo.ToString("N0", br),14}");
+                Console.WriteLine($"{b.Barra.PadRight(largura)} {b.Modelo.Id,-10} {b.Modelo.KW,7:F0} {b.Modelo.KWh,7:F0} {b.Modelo.Custo.ToString("N0", br),14}");
                 csv.AppendLine(string.Join(";", s.Nome, s.Viavel ? "sim" : "não", b.Barra, b.Modelo.Id,
                     b.Modelo.KW.ToString(br), b.Modelo.KWh.ToString(br), b.Modelo.Custo.ToString("F2", br)));
             }
-            Console.WriteLine($"{"TOTAL",-8} {s.Baterias.Count + " bateria(s)",-10} {s.Baterias.Sum(b => b.Modelo.KW),7:F0} {s.Baterias.Sum(b => b.Modelo.KWh),7:F0} {s.Custo.ToString("N0", br),14}");
+            Console.WriteLine($"{"TOTAL".PadRight(largura)} {s.Baterias.Count + " bateria(s)",-10} {s.Baterias.Sum(b => b.Modelo.KW),7:F0} {s.Baterias.Sum(b => b.Modelo.KWh),7:F0} {s.Custo.ToString("N0", br),14}");
             Console.WriteLine($"Vmax: {s.Resultado.VMax:F4} pu ({s.Resultado.NoVMax}, {s.Resultado.HoraVMax}h) | " +
                               $"Vmin: {s.Resultado.VMin:F4} pu ({s.Resultado.NoVMin}, {s.Resultado.HoraVMin}h)");
         }
         SalvarCsv("baterias.csv", csv);
     }
 
+    // No console, no máximo esta quantidade de barras (as mais altas no ponto de quebra); o CSV tem todas.
+    // Um alimentador da BDGD tem milhares de barras.
+    const int MaxBarrasConsole = 40;
+
     // Pior tensão do dia em cada barra, nos três cenários
     public static void CompararBarras(ResultadoDia sem, ResultadoDia hc, ResultadoDia com)
     {
+        var barras = sem.VMaxBarra.Keys.ToList();
+        ICollection<string> noConsole = barras.Count <= MaxBarrasConsole ? barras :
+            barras.OrderByDescending(b => com.VMaxBarra[b]).Take(MaxBarrasConsole).ToHashSet();
+        int largura = Math.Max(10, noConsole.Max(b => b.Length));
+
         Console.WriteLine("\n===== TENSÃO MÁXIMA DO DIA POR BARRA (pu) =====");
-        Console.WriteLine($"{"Barra",-10} {"Sem GD",8} {"HC",8} {"Violação",9} {"ΔV",8}  Status");
+        if (noConsole.Count < barras.Count)
+            Console.WriteLine($"(as {noConsole.Count} barras mais altas no ponto de quebra, de {barras.Count}; todas em comparacao_barras.csv)");
+        Console.WriteLine($"{"Barra".PadRight(largura)} {"Sem GD",8} {"HC",8} {"Violação",9} {"ΔV",8}  Status");
 
         var csv = new StringBuilder("Barra;Vmax sem GD;Vmax hosting capacity;Vmax violação;ΔVmax (violação - sem GD);" +
                                     "Vmin sem GD;Vmin violação;Status sem GD;Status violação\n");
-        foreach (var barra in sem.VMaxBarra.Keys)
+        foreach (var barra in barras)
         {
             bool ignorada = Config.BarrasIgnoradas.Contains(barra);
             double dv = com.VMaxBarra[barra] - sem.VMaxBarra[barra];
             string stSem = ignorada ? "referência" : Status(barra, sem.VMaxBarra[barra], sem.VMinBarra[barra]);
             string stCom = ignorada ? "referência" : Status(barra, com.VMaxBarra[barra], com.VMinBarra[barra]);
 
-            Console.WriteLine($"{barra,-10} {sem.VMaxBarra[barra],8:F4} {hc.VMaxBarra[barra],8:F4} {com.VMaxBarra[barra],9:F4} {dv,8:+0.0000;-0.0000}  {stCom}");
+            if (noConsole.Contains(barra))
+                Console.WriteLine($"{barra.PadRight(largura)} {sem.VMaxBarra[barra],8:F4} {hc.VMaxBarra[barra],8:F4} {com.VMaxBarra[barra],9:F4} {dv,8:+0.0000;-0.0000}  {stCom}");
             csv.AppendLine(string.Join(";", barra,
                 sem.VMaxBarra[barra].ToString("F4", br), hc.VMaxBarra[barra].ToString("F4", br),
                 com.VMaxBarra[barra].ToString("F4", br), dv.ToString("F4", br),
