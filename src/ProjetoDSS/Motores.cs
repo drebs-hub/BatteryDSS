@@ -86,6 +86,11 @@ public sealed class Motores
     // Custo: todas as horas são medidas numa ÚNICA passada do dia (as sondas não alteram o estado das
     // baterias nem os taps). Em redes grandes, as horas extras só são medidas nas barras mais promissoras
     // da pior hora, para a triagem não ficar mais cara.
+    //
+    // TRIAGEM HÍBRIDA (redes com mais de Config.PreSelecaoTriagem candidatas): a sonda custa uma solução do
+    // fluxo por barra, e um alimentador rural tem milhares de barras. Antes dela, a sensibilidade linear
+    // (Simulador.SensibilidadeLinear: a mesma nota, para todas as barras, em uma solução por hora) escolhe
+    // as Config.PreSelecaoTriagem mais promissoras, e só essas passam pela sonda, que decide a ordem.
     public Dictionary<string, double> Triagem(double fator, IReadOnlyList<Bateria> baterias, ResultadoDia r,
                                               IReadOnlyList<string> candidatas, double kwSonda, int manter)
     {
@@ -98,6 +103,17 @@ public sealed class Motores
             double total = piores.Sum(x => x.exc);
             for (int i = 0; i < piores.Count; i++)
                 horas.Add((piores[i].Hora, sobre, piores[i].exc / total, i == 0));
+        }
+
+        if (Config.PreSelecaoTriagem > 0 && candidatas.Count > Config.PreSelecaoTriagem)
+        {
+            var linear = principal.SensibilidadeLinear(fator, baterias, horas.Select(h => (h.hora, h.sobre, h.peso)).ToList(),
+                                                       candidatas, kwSonda);
+            // Só filtra: as escolhidas seguem na ordem original. Com a violação já pequena, a sonda dá a nota
+            // máxima a muitas barras, e o desempate é essa ordem; reordenar pela conta linear mudaria as
+            // barras testadas (na Copel 803 isso fez a construção parar sem resolver a subtensão).
+            var escolhidas = candidatas.OrderByDescending(b => linear[b]).Take(Config.PreSelecaoTriagem).ToHashSet();
+            candidatas = candidatas.Where(escolhidas.Contains).ToList();
         }
 
         // Circuito pequeno: todas as horas em todas as barras, numa passada

@@ -114,8 +114,12 @@ public static class Config
     // Sensibilidade ponderada no tempo: usa as N piores horas de sobretensão e as N piores de
     // subtensão, cada uma com peso proporcional à violação naquela hora.
     public static int HorasSensibilidade { get; set; } = 3;
+    // Redes com mais candidatas que isto (alimentadores rurais têm milhares): uma conta linear da mesma
+    // sensibilidade escolhe estas barras, e só elas passam pela sonda (veja Motores.Triagem). Nos testes
+    // (Copel e IEEE 8500), as 90 melhores barras da sonda estavam sempre entre as 300 da conta linear.
+    public static int PreSelecaoTriagem { get; set; } = 300;      // 0 = a sonda passa por todas
     public static int IteracoesLns { get; set; } = 15;            // reconstruções parciais (fuga de ótimo local)
-    public static double TempoMaxMin { get; set; } = 15;          // limite de tempo da otimização
+    public static double TempoMaxMin { get; set; } = 30;          // limite de tempo da otimização
     public static int Semente { get; set; } = 1;                  // semente aleatória (resultado reproduzível)
 
     // Simulações em paralelo (um motor OpenDSS por thread). Não muda a resposta, só o tempo. Mais threads
@@ -174,11 +178,13 @@ public static class Config
           --multiplicador <x>      GD da etapa 3 = x vezes a GD do ponto de quebra (padrão 1,0)
 
         Otimizador (1º menor custo, 2º menos baterias):
-          --tempo-max <min>        limite de tempo da otimização (padrão 15)
+          --tempo-max <min>        limite de tempo da otimização (padrão 30)
           --candidatas <n>         barras avaliadas a cada passo, escolhidas pela triagem (padrão 30)
           --paciencia <n>          barras seguidas sem melhora antes de parar de testar um modelo,
                                    na ordem da sensibilidade (padrão 4; 0 = testa todas)
           --horas-sensibilidade <n> piores horas de sobre e de subtensão usadas na triagem (padrão 3)
+          --pre-selecao <n>        em redes com mais candidatas que isso, uma conta linear escolhe as n
+                                   que passam pela triagem por sonda (padrão 300; 0 = sonda em todas)
           --iteracoes <n>          reconstruções parciais para escapar de ótimos locais (padrão 15)
           --max-baterias <n>       limite de baterias (padrão 0 = sem limite)
           --semente <n>            semente aleatória (padrão 1)
@@ -212,6 +218,7 @@ public static class Config
                     case "--tempo-max": TempoMaxMin = Numero(Valor(), a); break;
                     case "--candidatas": CandidatasPorPasso = (int)Numero(Valor(), a); break;
                     case "--paciencia": Paciencia = (int)Numero(Valor(), a); break;
+                    case "--pre-selecao": PreSelecaoTriagem = Math.Max(0, (int)Numero(Valor(), a)); break;
                     case "--horas-sensibilidade": HorasSensibilidade = Math.Max(1, (int)Numero(Valor(), a)); break;
                     case "--iteracoes": IteracoesLns = (int)Numero(Valor(), a); break;
                     case "--semente": Semente = (int)Numero(Valor(), a); break;

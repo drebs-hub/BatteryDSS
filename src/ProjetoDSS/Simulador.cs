@@ -462,6 +462,113 @@ public class Simulador
         return pontos;
     }
 
+    // PRÉ-SELEÇÃO LINEAR da triagem (veja Motores.Triagem): a mesma nota da sonda, para TODAS as barras de
+    // uma vez, pela rede linearizada no ponto de operação. Em vez de pôr a sonda em cada barra (uma solução
+    // por barra), usa a reciprocidade da rede (Zij = Zji): injeta correntes minúsculas nos nós que violam,
+    // com peso igual à derivada da violação somada, e resolve UMA vez. A variação de tensão que aparece
+    // em cada barra é quanto a violação mudaria com uma corrente injetada ali; com as correntes que a
+    // sonda puxaria (carga trifásica em delta), sai a nota de cada barra.
+    // É uma aproximação (as cargas não são lineares), por isso só escolhe quais barras vão para a sonda.
+    public Dictionary<string, double> SensibilidadeLinear(double fator, IReadOnlyList<Bateria> baterias,
+                                                          List<(int hora, bool sobre, double peso)> horas,
+                                                          IReadOnlyList<string> barras, double kwSonda)
+    {
+        var pontos = barras.ToDictionary(b => b, _ => 0.0);
+        if (horas.Count == 0 || barras.Count == 0) return pontos;
+
+        MontarCircuito(fator, baterias);
+        var circ = dss.ActiveCircuit;
+        IniciarDia();
+        var sonda = new System.Numerics.Complex(kwSonda, Config.VoltVar ? kwSonda : 0) * 1000 / 3;   // VA por ramo do delta
+        int ultima = horas.Max(h => h.hora);
+        MapaNos? mapa = null;
+        Dictionary<string, int>? indice = null;
+        int fontes = 0;
+
+        for (int passo = 1; passo <= ultima; passo++)
+        {
+            try { dss.Text.Command = "Solve"; }
+            catch (Exception e) { throw new NaoConvergiuException($"{e.Message} (triagem, hora={passo})"); }
+            int hora = circ.Solution.Hour;
+            var aqui = horas.Where(h => h.hora == hora).ToList();
+            if (aqui.Count == 0) continue;
+
+            int modoControle = circ.Solution.ControlMode;
+            double tolerancia = circ.Solution.Tolerance;
+            dss.Text.Command = "Set ControlMode=OFF";   // congela taps e inversores, como a sonda
+            // As variações de tensão medidas são minúsculas: a solução precisa ser bem mais precisa que a padrão
+            circ.Solution.Tolerance = 1e-10;
+            circ.Solution.SolveNoControl();
+            mapa ??= new MapaNos(circ.AllNodeNames);
+            indice ??= mapa.Nomes.Select((n, k) => (n, k)).ToDictionary(x => x.n.ToLowerInvariant(), x => x.k);
+            var v0 = Complexos(circ.AllBusVolts);
+            double[] pu0 = circ.AllBusVmagPu;
+            var m0 = mapa.Medir(pu0);
+
+            foreach (var (_, sobre, peso) in aqui)
+            {
+                double e0 = sobre ? m0.SomaSup : m0.SomaInf;
+                if (e0 <= 0) continue;
+
+                // Violação somada = soma de s x (|Vi| / Vbase_i) nos nós que violam (s = +1 sobre, -1 subtensão).
+                // Sua derivada em relação a Vi é a corrente injetada no nó i: s / Vbase_i x conj(Vi / |Vi|).
+                var injecoes = new List<(int No, System.Numerics.Complex I)>();
+                for (int k = 0; k < pu0.Length; k++)
+                {
+                    if (!mapa.Usar[k] || pu0[k] <= 0) continue;
+                    double excesso = sobre ? pu0[k] - mapa.Sup[k] : mapa.Inf[k] - pu0[k];
+                    if (excesso <= 0) continue;
+                    double vbase = v0[k].Magnitude / pu0[k];
+                    injecoes.Add((k, (sobre ? 1 : -1) / vbase * System.Numerics.Complex.Conjugate(v0[k] / v0[k].Magnitude)));
+                }
+                if (injecoes.Count == 0) continue;
+
+                // Escala: a maior corrente fica em 0,01 A (resposta linear, bem acima da tolerância da solução)
+                double escala = 0.01 / injecoes.Max(x => x.I.Magnitude);
+                var nomes = new List<string>();
+                foreach (var (k, i) in injecoes)
+                {
+                    var corrente = i * escala;
+                    string nome = $"Linear{++fontes}";
+                    nomes.Add(nome);
+                    dss.Text.Command = Inv($"New Isource.{nome} phases=1 bus1={mapa.Nomes[k]} amps={corrente.Magnitude:R}") +
+                                       Inv($" angle={corrente.Phase * 180 / Math.PI:R}");
+                }
+                try { circ.Solution.SolveNoControl(); }
+                catch { foreach (var n in nomes) Cmd($"Isource.{n}.enabled=no"); continue; }
+                var v1 = Complexos(circ.AllBusVolts);
+                foreach (var n in nomes) Cmd($"Isource.{n}.enabled=no");
+                if (!circ.Solution.Converged) continue;
+
+                // Nota de cada barra: a sonda (delta, S por ramo) puxa I_ab = conj(S / V_ab) de a para b etc.
+                // A variação da violação é Re(soma de lambda_n x dI_n), com lambda = dV / escala.
+                foreach (var barra in barras)
+                {
+                    if (!indice.TryGetValue(barra + ".1", out int a) || !indice.TryGetValue(barra + ".2", out int b) ||
+                        !indice.TryGetValue(barra + ".3", out int c)) continue;
+                    if (pu0[a] <= 0 || pu0[b] <= 0 || pu0[c] <= 0) continue;   // barra desligada: a sonda não faria nada
+                    var s = sobre ? sonda : -sonda;   // subtensão: a sonda injeta (gerador)
+                    var iab = System.Numerics.Complex.Conjugate(s / (v0[a] - v0[b]));
+                    var ibc = System.Numerics.Complex.Conjugate(s / (v0[b] - v0[c]));
+                    var ica = System.Numerics.Complex.Conjugate(s / (v0[c] - v0[a]));
+                    var variacao = ((v1[a] - v0[a]) * (ica - iab) + (v1[b] - v0[b]) * (iab - ibc) +
+                                    (v1[c] - v0[c]) * (ibc - ica)) / escala;
+                    pontos[barra] += peso * -variacao.Real / e0;
+                }
+            }
+            circ.Solution.Tolerance = tolerancia;
+            circ.Solution.ControlMode = modoControle;
+        }
+        return pontos;
+    }
+
+    static System.Numerics.Complex[] Complexos(double[] reIm)
+    {
+        var v = new System.Numerics.Complex[reIm.Length / 2];
+        for (int k = 0; k < v.Length; k++) v[k] = new(reIm[2 * k], reIm[2 * k + 1]);
+        return v;
+    }
+
     // Lê o estado atual do circuito (após SimularDia com pararNaHora) e monta o perfil por distância.
     public Perfil ColetarPerfil(string nome)
     {
