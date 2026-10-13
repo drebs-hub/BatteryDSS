@@ -21,13 +21,19 @@ namespace ProjetoDSS;
 //
 // Qualquer conjunto simulado que fique viável é candidato a melhor solução (incumbente). Opções que
 // já custam mais que a incumbente nem são simuladas (poda por custo).
+//
+// PARALELISMO sem mudar a resposta: o algoritmo continua decidindo em sequência, opção por opção. O
+// que muda é que as próximas opções da fila são simuladas antes, todas ao mesmo tempo (Antecipar), e
+// ficam guardadas até a vez delas. Uma simulação antecipada só "conta" (vira incumbente, entra nas
+// estatísticas) quando o algoritmo chega nela; as que ele não chega a usar são descartadas.
 public class OtimizadorBaterias
 {
-    readonly Simulador sim;
+    readonly Motores motores;
     readonly double fator;
     readonly List<string> candidatas;
     readonly ModeloBateria[] catalogo = Config.Catalogo.OrderBy(m => m.Custo).ToArray();
     readonly Dictionary<string, ResultadoDia?> cache = new();
+    readonly Dictionary<string, Motores.Saida> antecipadas = new();   // simuladas, ainda não usadas
     readonly Dictionary<string, List<string>> cacheTriagem = new();
     readonly Random rnd = new(Config.Semente);
 
@@ -44,14 +50,14 @@ public class OtimizadorBaterias
     double excessoNaTriagemCompleta;
 
     // Estatísticas de cada Resolver (o cache de simulações continua valendo entre eles)
-    int avaliacoes, triagens;
+    int avaliacoes, triagens, descartadas;
     readonly Stopwatch relogio = new(), tempoTriagem = new(), tempoSimulacao = new();
 
     public IReadOnlyList<string> Candidatas => candidatas;
 
-    public OtimizadorBaterias(Simulador sim, double fator)
+    public OtimizadorBaterias(Motores motores, Simulador sim, double fator)
     {
-        this.sim = sim;
+        this.motores = motores;
         this.fator = fator;
         candidatas = sim.BarrasCandidatas();
         Console.WriteLine($"Barras candidatas: {candidatas.Count}" +
@@ -72,7 +78,8 @@ public class OtimizadorBaterias
         incumbente = null;
         resIncumbente = null;
         conjuntoPromissor = null;   // o objetivo pode ter mudado (com ou sem exigir a subtensão)
-        avaliacoes = triagens = 0;
+        avaliacoes = triagens = descartadas = 0;
+        antecipadas.Clear();
         relogio.Restart();
         tempoTriagem.Reset();
         tempoSimulacao.Reset();
@@ -118,9 +125,12 @@ public class OtimizadorBaterias
         }
 
         if (TempoEsgotado()) Console.WriteLine($"   (limite de {Config.TempoMaxMin:F0} min atingido; usando a melhor solução até aqui)");
+        descartadas += antecipadas.Count;
+        antecipadas.Clear();
         Console.WriteLine($"   {avaliacoes} simulações + {triagens} triagens " +
                           $"(simulações: {tempoSimulacao.Elapsed.TotalSeconds:F0} s, triagem: {tempoTriagem.Elapsed.TotalSeconds:F0} s) " +
-                          $"em {relogio.Elapsed.TotalSeconds:F0} s");
+                          $"em {relogio.Elapsed.TotalSeconds:F0} s" +
+                          (motores.Quantidade > 1 ? $" | {motores.Quantidade} motores em paralelo, {descartadas} simulações antecipadas sem uso" : ""));
 
         return incumbente is not null
             ? new Solucao(nome, Ordenar(incumbente), resIncumbente!, true)
@@ -152,11 +162,16 @@ public class OtimizadorBaterias
                 // superar a melhor nota deste modelo (a melhor costuma estar entre as primeiras)
                 double melhorDoModelo = 0;
                 int semMelhora = 0;
-                foreach (var barra in Triar(atual, resAtual))
+                var barras = Triar(atual, resAtual);
+                for (int k = 0; k < barras.Count; k++)
                 {
                     if (TempoEsgotado()) break;
                     if (Config.Paciencia > 0 && semMelhora >= Config.Paciencia) break;
-                    var cand = new Bateria(barra, modelo);
+                    // Simula as próximas barras da lista de uma vez, uma por motor
+                    if (k % motores.Quantidade == 0)
+                        Antecipar(barras.Skip(k).Take(motores.Quantidade)
+                                        .Select(b => (List<Bateria>)[.. atual, new Bateria(b, modelo)]));
+                    var cand = new Bateria(barras[k], modelo);
                     var r = Avaliar([.. atual, cand]);
                     double ganho = r is null ? 0 : e0 - Excesso(r);
                     if (ganho > 1e-9) opcoes.Add((cand, r!, ganho / modelo.Custo));
@@ -215,19 +230,20 @@ public class OtimizadorBaterias
             melhorou = false;
 
             // a) remover (da mais cara para a mais barata)
+            AnteciparMelhores(Indices(atual).Select(i => Sem(atual, i)), atual);
             foreach (int i in Indices(atual).OrderByDescending(i => atual[i].Modelo.Custo))
-                if (Tentar(atual.Where((_, j) => j != i).ToList(), ref atual, ref resAtual, $"removida {atual[i].Modelo.Id} da barra {atual[i].Barra}"))
+                if (Tentar(Sem(atual, i), ref atual, ref resAtual, $"removida {atual[i].Modelo.Id} da barra {atual[i].Barra}"))
                 { melhorou = true; break; }
             if (melhorou) continue;
 
             // b) rebaixar na mesma barra (o primeiro modelo viável, do mais barato, é o melhor)
+            AnteciparMelhores(Indices(atual).SelectMany(i => catalogo.Where(m => m.Custo < atual[i].Modelo.Custo)
+                                                                     .Select(m => Trocar(atual, i, atual[i] with { Modelo = m }))), atual);
             foreach (int i in Indices(atual))
             {
                 foreach (var m in catalogo.Where(m => m.Custo < atual[i].Modelo.Custo))
                 {
-                    var teste = atual.ToList();
-                    teste[i] = atual[i] with { Modelo = m };
-                    if (Tentar(teste, ref atual, ref resAtual, $"barra {atual[i].Barra}: {atual[i].Modelo.Id} -> {m.Id}")) { melhorou = true; break; }
+                    if (Tentar(Trocar(atual, i, atual[i] with { Modelo = m }), ref atual, ref resAtual, $"barra {atual[i].Barra}: {atual[i].Modelo.Id} -> {m.Id}")) { melhorou = true; break; }
                 }
                 if (melhorou) break;
             }
@@ -236,10 +252,12 @@ public class OtimizadorBaterias
             // c) mudar de barra com um modelo mais barato
             foreach (int i in Indices(atual))
             {
-                var resto = atual.Where((_, j) => j != i).ToList();
+                var resto = Sem(atual, i);
                 var resResto = Avaliar(resto);
                 if (resResto is null) continue;
                 var barras = Triar(resto, resResto).Where(b => b != atual[i].Barra).Take(10).ToList();
+                AnteciparMelhores(catalogo.Where(m => m.Custo < atual[i].Modelo.Custo)
+                                          .SelectMany(m => barras.Select(b => (List<Bateria>)[.. resto, new Bateria(b, m)])), atual);
                 foreach (var m in catalogo.Where(m => m.Custo < atual[i].Modelo.Custo))
                 {
                     foreach (var barra in barras)
@@ -258,6 +276,8 @@ public class OtimizadorBaterias
             {
                 var resto = atual.Where(b => b.Barra != grupo.Key).ToList();
                 double custoBarra = grupo.Sum(b => b.Modelo.Custo);
+                AnteciparMelhores(catalogo.Where(m => m.Custo <= custoBarra)
+                                          .Select(m => (List<Bateria>)[.. resto, new Bateria(grupo.Key, m)]), atual);
                 foreach (var m in catalogo.Where(m => m.Custo <= custoBarra))
                     if (Tentar([.. resto, new Bateria(grupo.Key, m)], ref atual, ref resAtual,
                                $"barra {grupo.Key}: {string.Join(" + ", grupo.Select(b => b.Modelo.Id))} -> {m.Id}"))
@@ -267,14 +287,17 @@ public class OtimizadorBaterias
             if (melhorou) continue;
 
             // e) fundir duas baterias em uma (mais barata que as duas juntas, ou igual com menos baterias)
+            Antecipar(Indices(atual).SelectMany(i => Indices(atual).Where(j => j > i).Select(j => Sem(atual, i, j))));
             for (int i = 0; i < atual.Count && !melhorou; i++)
                 for (int j = i + 1; j < atual.Count && !melhorou; j++)
                 {
-                    var resto = atual.Where((_, k) => k != i && k != j).ToList();
+                    var resto = Sem(atual, i, j);
                     var resResto = Avaliar(resto);
                     if (resResto is null) continue;
                     double custoPar = atual[i].Modelo.Custo + atual[j].Modelo.Custo;
                     var barras = new[] { atual[i].Barra, atual[j].Barra }.Concat(Triar(resto, resResto).Take(5)).Distinct().ToList();
+                    AnteciparMelhores(catalogo.Where(m => m.Custo <= custoPar)
+                                              .SelectMany(m => barras.Select(b => (List<Bateria>)[.. resto, new Bateria(b, m)])), atual);
                     foreach (var m in catalogo.Where(m => m.Custo <= custoPar))
                     {
                         foreach (var barra in barras)
@@ -326,7 +349,7 @@ public class OtimizadorBaterias
         triagens++;
         double kwSonda = catalogo[0].KW;
         tempoTriagem.Start();
-        var pontos = sim.Triagem(fator, atual, resAtual, sondadas, kwSonda, Config.CandidatasPorPasso);
+        var pontos = motores.Triagem(fator, atual, resAtual, sondadas, kwSonda, Config.CandidatasPorPasso);
         tempoTriagem.Stop();
         var ordenadas = pontos.OrderByDescending(p => p.Value).Select(p => p.Key).ToList();
 
@@ -348,22 +371,46 @@ public class OtimizadorBaterias
         string chave = Chave(baterias);
         if (cache.TryGetValue(chave, out var r)) return r;
         avaliacoes++;
-        try
+        if (!antecipadas.Remove(chave, out var saida))
         {
             tempoSimulacao.Start();
-            try { r = sim.SimularDia(fator, baterias); }
-            finally { tempoSimulacao.Stop(); }
+            saida = motores.Simular([new(fator, baterias)])[0];
+            tempoSimulacao.Stop();
         }
-        catch (NaoConvergiuException)
-        {
-            r = null;
-        }
+        // Não convergir (ex.: bateria grande demais para o transformador local) só descarta a opção;
+        // qualquer outro erro é do circuito e interrompe a execução, como antes
+        r = saida.Erro is NaoConvergiuException ? null : saida.Valor;
         cache[chave] = r;
 
         if (Viavel(r) && (incumbente is null || Melhor(baterias, incumbente)))
             (incumbente, resIncumbente) = (baterias.ToList(), r);
         return r;
     }
+
+    // Simula de uma vez, em paralelo, os conjuntos que o algoritmo provavelmente vai avaliar em seguida
+    // (na ordem em que vai avaliá-los). Os já simulados ficam de fora. Com um motor só, não faz nada:
+    // cada Avaliar simula na hora, exatamente como antes.
+    void Antecipar(IEnumerable<List<Bateria>> conjuntos)
+    {
+        if (motores.Quantidade <= 1 || TempoEsgotado()) return;
+        var novos = new List<(string Chave, List<Bateria> Baterias)>();
+        var vistas = new HashSet<string>();
+        foreach (var c in conjuntos)
+        {
+            string chave = Chave(c);
+            if (!cache.ContainsKey(chave) && !antecipadas.ContainsKey(chave) && vistas.Add(chave)) novos.Add((chave, c));
+        }
+        if (novos.Count <= 1) return;   // um só: o próprio Avaliar simula
+
+        tempoSimulacao.Start();
+        var saidas = motores.Simular(novos.Select(n => new Motores.Caso(fator, n.Baterias)).ToList());
+        tempoSimulacao.Stop();
+        for (int i = 0; i < novos.Count; i++) antecipadas[novos[i].Chave] = saidas[i];
+    }
+
+    // Na busca local, Tentar só simula o que seria melhor que a solução atual: antecipa só esses
+    void AnteciparMelhores(IEnumerable<List<Bateria>> testes, List<Bateria> atual) =>
+        Antecipar(testes.Where(t => Melhor(t, atual)));
 
     bool Viavel(ResultadoDia? r) =>
         r is not null && r.ExcessoSup <= 0 && r.ExcessoInf <= tolSubtensao + 1e-6;
@@ -384,5 +431,7 @@ public class OtimizadorBaterias
 
     static string Chave(List<Bateria> b) => string.Join("|", b.Select(x => $"{x.Barra}:{x.Modelo.Id}").Order());
     static IEnumerable<int> Indices(List<Bateria> b) => Enumerable.Range(0, b.Count);
+    static List<Bateria> Sem(List<Bateria> b, params int[] fora) => b.Where((_, j) => !fora.Contains(j)).ToList();
+    static List<Bateria> Trocar(List<Bateria> b, int i, Bateria nova) => b.Select((x, j) => j == i ? nova : x).ToList();
     static List<Bateria> Ordenar(List<Bateria> b) => b.OrderBy(x => x.Barra).ThenBy(x => x.Modelo.Custo).ToList();
 }

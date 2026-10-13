@@ -111,6 +111,11 @@ public static class Config
     public static double TempoMaxMin { get; set; } = 15;          // limite de tempo da otimização
     public static int Semente { get; set; } = 1;                  // semente aleatória (resultado reproduzível)
 
+    // Simulações em paralelo (um motor OpenDSS por thread). Não muda a resposta, só o tempo. Mais threads
+    // nem sempre é melhor: os motores disputam a memória e o cache do processador. Num i7-12700 (20
+    // threads lógicas), alimentador Copel: 1 thread 345 s, 4 threads 170 s, 8 threads 224 s, 20 threads 368 s.
+    public static int Threads { get; set; } = Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
+
     // Inversor da bateria com controle volt-var (IEEE 1547): injeta reativo com tensão baixa e
     // absorve com tensão alta, sem gastar energia armazenada. A potência ativa tem prioridade.
     public static bool VoltVar { get; set; } = true;
@@ -169,6 +174,9 @@ public static class Config
           --max-baterias <n>       limite de baterias (padrão 0 = sem limite)
           --semente <n>            semente aleatória (padrão 1)
           --sem-voltvar            inversor da bateria sem controle de reativo (só potência ativa)
+          --threads <n>            simulações em paralelo (padrão 4; 1 = uma por vez). Muda só o tempo,
+                                   não o resultado. Acima de 4 costuma ficar MAIS lento (os motores
+                                   disputam a memória do processador)
           --ajuda                  mostra esta ajuda
         """;
 
@@ -199,6 +207,7 @@ public static class Config
                     case "--iteracoes": IteracoesLns = (int)Numero(Valor(), a); break;
                     case "--semente": Semente = (int)Numero(Valor(), a); break;
                     case "--sem-voltvar": VoltVar = false; break;
+                    case "--threads": Threads = Math.Max(1, (int)Numero(Valor(), a)); break;
                     case "--passo": PassoFator = Numero(Valor(), a); break;
                     case "--max-baterias": MaxBaterias = (int)Numero(Valor(), a); break;
                     case "--multiplicador": MultiplicadorGdEtapa3 = Numero(Valor(), a); break;

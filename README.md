@@ -51,7 +51,8 @@ convertido em `dss/`.
 src/ProjetoDSS/        o programa
   Program.cs             fluxo das etapas (caso base, varredura de GD, baterias, relatórios)
   Config.cs              parâmetros e linha de comando
-  Simulador.cs           tudo que fala com o OpenDSS (dss_sharp): simulação do dia, triagem por sonda
+  Simulador.cs           tudo que fala com o OpenDSS (dss_sharp): simulação do dia, sonda da triagem
+  Motores.cs             simulações em paralelo (varredura, busca binária, triagem, baterias)
   OtimizadorBaterias.cs  escolha das baterias (construção gulosa, busca local, reconstruções)
   Modelos.cs             resultados, baterias e despacho
   Relatorios.cs          saídas no console e CSV

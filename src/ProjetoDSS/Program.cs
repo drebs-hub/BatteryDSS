@@ -23,8 +23,10 @@ Console.WriteLine(Config.VminUsuario
     ? $"Limites:  {Config.LimiteInferiorPu:F3} a {Config.LimiteSuperiorPu:F3} pu"
     : $"Limites:  {Config.LimiteInferiorPu:F2} (MT) / {Config.LimiteInferiorBtPu:F2} (BT) a {Config.LimiteSuperiorPu:F2} pu (PRODIST)");
 Console.WriteLine($"Folga:    {Config.ToleranciaPioraPu:F4} pu (barras que já violam sem GD)");
+Console.WriteLine($"Threads:  {Config.Threads} simulações em paralelo");
 
 var sim = new Simulador();
+var motores = new Motores(sim, Config.Threads);   // simulações em paralelo (varredura, busca binária, triagem, baterias)
 try
 {
     var problemas = sim.Diagnosticar();
@@ -132,23 +134,8 @@ int Executar()
 
     // ---------- ETAPA 2a: AUMENTAR A GD ATÉ VIOLAR O LIMITE (varredura grossa) ----------
     Console.WriteLine("\n===== VARREDURA DE PENETRAÇÃO DE GD =====");
-    List<ResultadoDia> varredura = [casoBase];
-    ResultadoDia ultimoOk = casoBase;
-    ResultadoDia? violacao = null;
-
-    for (double fator = Config.PassoFator; fator <= Config.FatorMaximo + 1e-9; fator += Config.PassoFator)
-    {
-        var r = sim.SimularDia(fator);
-        varredura.Add(r);
-        Relatorios.ImprimirIteracao(r);
-
-        if (r.Violou)
-        {
-            violacao = r;
-            break;
-        }
-        ultimoOk = r;
-    }
+    var (ultimoOk, violacao, passos) = motores.Varrer(casoBase);
+    List<ResultadoDia> varredura = [casoBase, .. passos];
 
     if (violacao is null)
     {
@@ -158,7 +145,7 @@ int Executar()
 
     // ---------- ETAPA 2b: REFINAR O PONTO DE QUEBRA (busca binária) ----------
     Console.WriteLine($"\n===== REFINAMENTO DO PONTO DE QUEBRA (tolerância de fator {Config.ToleranciaFator}) =====");
-    var (hostingCapacity, quebra, testados) = sim.RefinarPontoDeQuebra(ultimoOk, violacao);
+    var (hostingCapacity, quebra, testados) = motores.RefinarPontoDeQuebra(ultimoOk, violacao);
     varredura.AddRange(testados);
 
     Relatorios.Imprimir("ÚLTIMO PONTO SEM VIOLAÇÃO (hosting capacity)", hostingCapacity);
@@ -195,7 +182,7 @@ int Executar()
                       $"| descarga prioritária [{string.Join(", ", sim.Despacho.HorasDescarga)}] " +
                       $"| descarga extra [{string.Join(", ", sim.Despacho.HorasDescargaExtra)}]");
 
-    var otimizador = new OtimizadorBaterias(sim, fatorEtapa3);
+    var otimizador = new OtimizadorBaterias(motores, sim, fatorEtapa3);
     if (otimizador.Candidatas.Count == 0)
     {
         Console.WriteLine("\nO circuito não tem barras trifásicas (fora as de referência) para instalar baterias.");

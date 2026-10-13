@@ -6,7 +6,24 @@ public class NaoConvergiuException(string mensagem) : Exception(mensagem);
 
 public class Simulador
 {
-    readonly DSS dss = new() { AllowEditor = false };   // "Show" dentro do .dss não abre o bloco de notas
+    readonly DSS dss;
+
+    public Simulador() : this(new DSS()) { }
+
+    Simulador(DSS dss)
+    {
+        this.dss = dss;
+        dss.AllowEditor = false;   // "Show" dentro do .dss não abre o bloco de notas
+    }
+
+    // Outro motor OpenDSS independente (para simular em paralelo, veja Motores). Ele não muda a pasta
+    // atual do processo ao compilar: com vários motores, um não pode mexer na pasta do outro.
+    public Simulador NovoMotor()
+    {
+        var ctx = DSS.NewContext();
+        ctx.AllowChangeDir = false;
+        return new Simulador(ctx) { Despacho = Despacho };
+    }
 
     // Todo número que vai para o OpenDSS passa por aqui: o Windows em pt-BR formata 14.376 como "14,376",
     // e o OpenDSS lê a vírgula como separador (kV=14 e "376" vai para outro parâmetro).
@@ -385,53 +402,10 @@ public class Simulador
         }
     }
 
-    // TRIAGEM das barras candidatas (sensibilidade por perturbação): em vez de simular 24 h para cada
-    // barra e modelo, coloca uma pequena carga de teste ("sonda") em cada candidata, resolve só as horas
-    // críticas (com os controles congelados) e mede quanto a violação somada da rede diminui.
-    //  - horas de sobretensão: a sonda ABSORVE kW (e kvar, se volt-var), como a bateria carregando;
-    //  - horas de subtensão:   a sonda INJETA kW (e kvar), como a bateria descarregando.
-    // Só os nós que violam entram na soma (como a "pontuação por nós críticos" de Babacan 2016).
-    //
-    // Sensibilidade ponderada no tempo (ideia de matriz de sensibilidade com peso temporal): usa as
-    // N piores horas de cada tipo, com peso = violação daquela hora / violação das N horas. Cada tipo
-    // soma no máximo 1, então sobre e subtensão pesam igual. Nota final da barra: 0 a 2.
-    //
-    // Custo: todas as horas são medidas numa ÚNICA passada do dia (as sondas não alteram o estado das
-    // baterias nem os taps). Em redes grandes, as horas extras só são medidas nas barras mais promissoras
-    // da pior hora, para a triagem não ficar mais cara.
-    public Dictionary<string, double> Triagem(double fator, IReadOnlyList<Bateria> baterias, ResultadoDia r,
-                                              IReadOnlyList<string> candidatas, double kwSonda, int manter)
-    {
-        var horas = new List<(int hora, bool sobre, double peso, bool pior)>();
-        foreach (bool sobre in new[] { true, false })
-        {
-            var piores = r.Horas.Select(h => (h.Hora, exc: sobre ? h.SomaExcSup : h.SomaExcInf))
-                                .Where(x => x.exc > 0).OrderByDescending(x => x.exc)
-                                .Take(Config.HorasSensibilidade).ToList();
-            double total = piores.Sum(x => x.exc);
-            for (int i = 0; i < piores.Count; i++)
-                horas.Add((piores[i].Hora, sobre, piores[i].exc / total, i == 0));
-        }
-
-        // Circuito pequeno: todas as horas em todas as barras, numa passada
-        if (candidatas.Count <= 2 * manter)
-            return SondarHoras(fator, baterias, horas.Select(h => (h.hora, h.sobre, h.peso)).ToList(), candidatas, kwSonda);
-
-        // Circuito grande: 1ª passada só na pior hora de cada tipo (todas as barras);
-        // 2ª passada nas demais horas, só nas 2 x 'manter' barras melhores da 1ª
-        var piorHora = horas.Where(h => h.pior).Select(h => (h.hora, h.sobre, h.peso)).ToList();
-        var resto = horas.Where(h => !h.pior).Select(h => (h.hora, h.sobre, h.peso)).ToList();
-        var etapa1 = SondarHoras(fator, baterias, piorHora, candidatas, kwSonda);
-        if (resto.Count == 0) return etapa1;
-        var melhores = etapa1.OrderByDescending(p => p.Value).Take(2 * manter).Select(p => p.Key).ToList();
-        foreach (var (barra, nota) in SondarHoras(fator, baterias, resto, melhores, kwSonda))
-            etapa1[barra] += nota;
-        return etapa1;
-    }
-
-    // Uma passada do dia: nas horas pedidas, congela os controles, passa a sonda por cada barra e
-    // acumula peso x (redução relativa da violação). Depois desliga a sonda e segue o dia normalmente.
-    Dictionary<string, double> SondarHoras(double fator, IReadOnlyList<Bateria> baterias,
+    // Uma passada do dia (da TRIAGEM, veja Motores.Triagem): nas horas pedidas, congela os controles, passa
+    // a sonda por cada barra e acumula peso x (redução relativa da violação). Depois desliga a sonda e
+    // segue o dia normalmente.
+    public Dictionary<string, double> SondarHoras(double fator, IReadOnlyList<Bateria> baterias,
                                            List<(int hora, bool sobre, double peso)> horas,
                                            IReadOnlyList<string> barras, double kwSonda)
     {
@@ -486,24 +460,6 @@ public class Simulador
             circ.Solution.ControlMode = modoControle;
         }
         return pontos;
-    }
-
-    // Busca binária entre o último fator sem violação e o primeiro com violação,
-    // até a diferença de fator ficar abaixo de Config.ToleranciaFator.
-    // Obs.: supõe Vmax crescente com a GD; os taps dos reguladores podem quebrar isso localmente.
-    public (ResultadoDia ok, ResultadoDia violou, List<ResultadoDia> testados) RefinarPontoDeQuebra(
-        ResultadoDia ok, ResultadoDia violou)
-    {
-        var testados = new List<ResultadoDia>();
-        while (violou.Fator - ok.Fator > Config.ToleranciaFator)
-        {
-            var r = SimularDia((ok.Fator + violou.Fator) / 2);
-            testados.Add(r);
-            Console.WriteLine($"fator={r.Fator,7:F4} | GD={r.KwGd,8:F1} kW | Vmax={r.VMax:F4} pu ({r.NoVMax}, {r.HoraVMax}h)" +
-                              (r.Violou ? "  viola" : "  ok"));
-            if (r.Violou) violou = r; else ok = r;
-        }
-        return (ok, violou, testados);
     }
 
     // Lê o estado atual do circuito (após SimularDia com pararNaHora) e monta o perfil por distância.
