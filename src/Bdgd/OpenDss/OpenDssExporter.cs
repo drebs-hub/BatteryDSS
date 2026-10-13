@@ -8,7 +8,9 @@ using System.Text;
 namespace Bdgd.OpenDss;
 
 // Result of the conversion of one feeder: one master per day type (DU/SA/DO) and month.
-public sealed record FeederExport(string Feeder, string Folder, int Year, int Loads, IReadOnlyList<string> Warnings)
+// CappedRegulators: regulator units whose target was capped by MaxRegulatorTargetPu
+public sealed record FeederExport(string Feeder, string Folder, int Year, int Loads, IReadOnlyList<string> Warnings,
+                                 int CappedRegulators = 0)
 {
     public string MasterPath(string dayType = "DU", int month = 1) => Path.Combine(Folder, MasterName(dayType, month));
 
@@ -200,18 +202,24 @@ public sealed partial class OpenDssExporter(BdgdGdb gdb, OpenDssExportOptions? o
             if (rows.Count > 0)
                 Write(file, rows.Select(r => LineText(layer, r, reversed, thirdParty, isolated, repair, Warn)).Where(s => s.Length > 0));
 
+        int capped = 0;
         if (regs.Count > 0)
         {
             // TEN_REG is the target of the regulated side; some distributors register values that keep the MT above
-            // the PRODIST limit (1.05) with no GD at all (Copel: 1.1). MaxRegulatorTargetPu caps only those.
-            var high = regs.Select(r => r.Eq.D("TEN_REG")).Where(v => v > (opt.MaxRegulatorTargetPu ?? 1.05)).ToList();
+            // the PRODIST limit (1.05) with no GD at all (Copel: 1.1). MaxRegulatorTargetPu caps only those
+            // registered above RegulatorCapAbovePu. Only the units connected to the feeder count: the isolated ones
+            // are left out of the model.
+            var units = regs.Where(r => !isolated.Contains("REG_" + r.Id)).ToList();
+            double? cap = opt.MaxRegulatorTargetPu;
+            double above = opt.RegulatorCapAbovePu ?? cap ?? 1.05;
+            var high = units.Select(r => r.Eq.D("TEN_REG")).Where(v => v > above).ToList();
+            if (cap is not null) capped = high.Count;
             if (high.Count > 0)
-                Warn(opt.MaxRegulatorTargetPu is double cap
-                    ? $"{high.Count} regulator unit(s) with target above {N(cap)} pu (TEN_REG up to {N(high.Max())}) capped at {N(cap)} pu"
+                Warn(cap is double c
+                    ? $"{high.Count} regulator unit(s) with target above {N(above)} pu (TEN_REG up to {N(high.Max())}) capped at {N(c)} pu"
                     : $"{high.Count} regulator unit(s) with target above 1.05 pu (TEN_REG up to {N(high.Max())}): the MT is above the PRODIST " +
                       "limit even without GD; cap it with MaxRegulatorTargetPu (ProjetoDSS: --vreg-max)");
-            var units = regs.Where(r => !isolated.Contains("REG_" + r.Id));
-            Write("ReguladorMT", units.Select(r => RegulatorText(r, reversed, primaryKv, opt.MaxRegulatorTargetPu, Warn)));
+            Write("ReguladorMT", units.Select(r => RegulatorText(r, reversed, primaryKv, cap, above, Warn)));
         }
 
         var meters = branches.Where(b => b.Pac1 == pacIni || b.Pac2 == pacIni)
@@ -271,7 +279,7 @@ public sealed partial class OpenDssExporter(BdgdGdb gdb, OpenDssExportOptions? o
 
         log?.Invoke($"  {feeder}: {ssdmt.Count} MT segments, {ssdbt.Count} BT segments, {ramlig.Count} service drops, " +
                     $"{trafos.Count} transformers, {regs.Count} regulator units, {written} consumers, {ugbt.Count + ugmt.Count} GD");
-        return new FeederExport(feeder, folder, year, written, warnings);
+        return new FeederExport(feeder, folder, year, written, warnings, capped);
     }
 
     // ===================== Tables =====================

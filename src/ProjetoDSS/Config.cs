@@ -19,7 +19,14 @@ public static class Config
     public static int Mes { get; set; } = 1;
     public static bool IncluirGdBdgd { get; set; }           // a GD que já existe na BDGD entra no caso "sem GD"
     public static bool AjustarFasesBt { get; set; } = true;  // corrige fases da BT inconsistentes no cadastro
-    public static double? VregMaxPu { get; set; }            // alvo máximo dos reguladores (TEN_REG acima disso é limitado)
+
+    // Alvo dos reguladores (TEN_REG). Algumas distribuidoras cadastram um alvo acima do limite PRODIST (a Copel
+    // usa 1,1), e a MT fica acima de 1,05 pu sem nenhuma GD: não sobra nada para estudar. Por padrão, só os
+    // reguladores cadastrados ACIMA do limite superior passam a ter alvo = limite - 0,02 (1,03 pu); os demais
+    // ficam como cadastrados. --vreg-max <pu> força outro alvo máximo; --vreg-max nenhum mantém o cadastro.
+    public static double? VregMaxPu { get; set; }            // alvo máximo informado pelo usuário
+    public static bool VregAutomatico { get; set; } = true;
+    public const double FolgaVregAutomaticoPu = 0.02;
 
     // Elementos desligados logo após compilar (ex.: "Line.RBT_10800"): dado ruim da BDGD que impede a convergência
     public static string[] ElementosDesativados { get; set; } = [];
@@ -142,8 +149,10 @@ public static class Config
           --dia <DU|SA|DO>         dia típico: útil, sábado ou domingo/feriado (padrão DU)
           --mes <1-12>             mês da energia das cargas (padrão 1)
           --gd-bdgd                inclui a GD já existente na BDGD no caso "sem GD" (padrão: não inclui)
-          --vreg-max <pu>          limita o alvo dos reguladores cadastrados acima deste valor (ex.: 1,03;
-                                   a Copel cadastra TEN_REG = 1,1, o que deixa a MT acima de 1,05 sem GD)
+          --vreg-max <pu|nenhum>   alvo dos reguladores (TEN_REG). Padrão automático: os cadastrados acima
+                                   de 1,05 pu (a Copel usa 1,1, o que deixa a MT acima do limite sem GD)
+                                   passam a 1,03 pu, e os demais ficam como cadastrados. Com um valor,
+                                   limita a ele os cadastrados acima dele; "nenhum" mantém o cadastro
           --sem-ajuste-fases       não corrige as fases da BT inconsistentes no cadastro (modelo igual ao
                                    do bdgd2opendss; alimentadores com esse defeito podem não convergir)
           --desativar <e1,e2,...>  elementos desligados após compilar (ex.: Line.RBT_123), para contornar
@@ -225,8 +234,11 @@ public static class Config
                     case "--sem-ajuste-fases": AjustarFasesBt = false; break;
                     case "--resolver-subtensao-critica": ResolverSubtensaoCritica = true; break;
                     case "--vreg-max":
-                        VregMaxPu = Numero(Valor(), a);
-                        if (VregMaxPu is < 0.9 or > 1.1) throw new ArgumentException("--vreg-max deve estar entre 0,9 e 1,1 pu.");
+                        string vreg = Valor();
+                        VregAutomatico = false;
+                        if (vreg.Equals("nenhum", StringComparison.OrdinalIgnoreCase)) { VregMaxPu = null; break; }
+                        VregMaxPu = Numero(vreg, a);
+                        if (VregMaxPu is < 0.9 or > 1.1) throw new ArgumentException("--vreg-max deve estar entre 0,9 e 1,1 pu (ou \"nenhum\").");
                         break;
                     case "--desativar":
                         ElementosDesativados = Valor().Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);

@@ -40,9 +40,13 @@ public sealed class OpenDssExportOptions
     // where an inconsistent registry leaves floating conductors and the power flow may not converge.
     public bool RepairBtPhases { get; set; } = true;
 
-    // Caps the target of the regulators (EQRE.TEN_REG, pu) registered above it; null = as registered. Copel
-    // registers 1.1, which keeps the MT above 1.05 pu with no GD.
+    // Caps the target of the regulators (EQRE.TEN_REG, pu) registered above RegulatorCapAbovePu at this value;
+    // null = as registered. Copel registers 1.1, which keeps the MT above 1.05 pu with no GD.
     public double? MaxRegulatorTargetPu { get; set; }
+
+    // Which regulators MaxRegulatorTargetPu applies to: those registered above this target (pu). null = above
+    // the cap itself. E.g. cap 1.03 above 1.05: a TEN_REG of 1.1 becomes 1.03, a TEN_REG of 1.04 is kept.
+    public double? RegulatorCapAbovePu { get; set; }
 
     // Writes buscoords.csv (gerCoord).
     public bool WriteBusCoords { get; set; } = true;

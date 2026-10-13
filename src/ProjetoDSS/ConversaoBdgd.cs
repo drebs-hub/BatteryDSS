@@ -20,6 +20,12 @@ public static class ConversaoBdgd
             RepairBtPhases = Config.AjustarFasesBt,
             MaxRegulatorTargetPu = Config.VregMaxPu,
         };
+        // Automático: só os reguladores cadastrados acima do limite superior são limitados (veja Config.VregAutomatico)
+        if (Config.VregAutomatico)
+        {
+            opcoes.MaxRegulatorTargetPu = Config.LimiteSuperiorPu - Config.FolgaVregAutomaticoPu;
+            opcoes.RegulatorCapAbovePu = Config.LimiteSuperiorPu;
+        }
         var exportador = new OpenDssExporter(gdb, opcoes, Console.WriteLine);
 
         var alimentadores = exportador.Feeders();
@@ -39,6 +45,10 @@ public static class ConversaoBdgd
                           $"{r.Warnings.Count} aviso(s); arquivos em {r.Folder}");
         Console.WriteLine($"Dia típico: {Config.TipoDia} de {Config.Mes:00}/{r.Year} | GD existente da BDGD: " +
                           (Config.IncluirGdBdgd ? "incluída" : "não incluída (use --gd-bdgd)"));
+        if (r.CappedRegulators > 0)
+            Console.WriteLine($"Reguladores: {r.CappedRegulators} cadastrado(s) com alvo acima de " +
+                              $"{opcoes.RegulatorCapAbovePu ?? opcoes.MaxRegulatorTargetPu:F2} pu; alvo limitado a {opcoes.MaxRegulatorTargetPu:F2} pu" +
+                              (Config.VregAutomatico ? " (automático; --vreg-max nenhum mantém o cadastro)" : " (--vreg-max)"));
         return true;
     }
 

@@ -38,8 +38,9 @@ Dois cuidados com redes reais:
   bateria. Essas barras ficam fora do que a otimização precisa resolver: só não podem piorar.
   `--resolver-subtensao-critica` faz o programa tentar resolvê-las também.
 - **Alvo dos reguladores:** algumas distribuidoras cadastram `TEN_REG` alto (a Copel usa 1,1), e a MT
-  fica acima de 1,05 pu sem nenhuma GD. `--vreg-max 1.03` limita o alvo só dos reguladores
-  cadastrados acima desse valor; a conversão avisa quando encontra esse caso.
+  fica acima de 1,05 pu sem nenhuma GD. Nesse caso a conversão limita automaticamente o alvo desses
+  reguladores a 1,03 pu e avisa; os cadastrados até 1,05 pu ficam como estão. `--vreg-max <pu>`
+  escolhe outro alvo máximo e `--vreg-max nenhum` mantém o cadastro.
 
 Os resultados ficam em `saida/<circuito ou alimentador>/`: comparações em CSV (abrem no Excel),
 gráficos de perfil de tensão em HTML, a lista de baterias escolhidas e, para a BDGD, o circuito

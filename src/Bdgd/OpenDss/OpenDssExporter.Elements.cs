@@ -190,7 +190,7 @@ public sealed partial class OpenDssExporter
     }
 
     private static string RegulatorText(Regulator r, bool reversed, Dictionary<string, double> primaryKv, double? maxTarget,
-        Action<string> warn)
+        double capAbove, Action<string> warn)
     {
         var eq = r.Eq;
         var un = r.Un;
@@ -219,7 +219,8 @@ public sealed partial class OpenDssExporter
         double ptRatio = n2 is "1.2" or "2.3" or "3.1" or "1.2.3" ? kv1 * 10 : kv1 * 10 / Sqrt3;
         string buses = reversed ? $"\"{bus2}.{n2}\" \"{bus1}.{n1}\"" : $"\"{bus1}.{n1}\" \"{bus2}.{n2}\"";
         double total = eq.D0("PER_TOT"), noLoad = eq.D0("PER_FER");
-        double target = Math.Min(eq.D("TEN_REG"), maxTarget ?? double.MaxValue);
+        double registered = eq.D("TEN_REG");
+        double target = maxTarget is double cap && registered > capAbove ? Math.Min(registered, cap) : registered;
         string losses = $"%loadloss={N((total - noLoad) / (10 * kva))} %noloadloss={N(noLoad / (10 * kva))}";
         var text = $"New \"Transformer.REG_{id}\" phases={phases} windings=2 buses=[{buses}] conns=[{connP} {connS} ] " +
                    $"kvs=[{kvs}] kvas=[{N(kva)} {N(kva)}] xhl={N(eq.D("XHL"))} {losses}\n" +
