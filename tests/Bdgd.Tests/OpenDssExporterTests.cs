@@ -59,10 +59,10 @@ public sealed class OpenDssExporterTests : IDisposable
         // h1 comes in two records (summed); h2 has the same RAMAL (public BDGD): names R1_1 and R1_2
         .Table("UCBT_tab", Consumer("h1", "R1", "372"), Consumer("h1", "R1", "372"), Consumer("h2", "R1", "372"));
 
-    private (FeederExport Result, Func<string, string> File) Export()
+    private (FeederExport Result, Func<string, string> File) Export(TestGdb? bdgd = null, OpenDssExportOptions? options = null)
     {
-        using var gdb = Bdgd().Open();
-        var result = new OpenDssExporter(gdb).Export("F1", output);
+        using var gdb = (bdgd ?? Bdgd()).Open();
+        var result = new OpenDssExporter(gdb, options).Export("F1", output);
         return (result, name => System.IO.File.ReadAllText(Path.Combine(result.Folder, name)));
     }
 
@@ -115,5 +115,20 @@ public sealed class OpenDssExporterTests : IDisposable
         Assert.DoesNotContain("GD_", master);
         Assert.Equal(36, Directory.GetFiles(result.Folder, "Master_*.dss").Length);
         Assert.Contains(result.Warnings, w => w.Contains("not connected", StringComparison.Ordinal));
+    }
+
+    // GD registered on phase B at UC1, whose drop only carries phase A: with the BT repair it goes to phase A like a
+    // load would (on node 2 it would float and the power flow would diverge as soon as the sun rises)
+    [Fact]
+    public void Existing_gd_follows_the_bt_phase_repair()
+    {
+        TestGdb WithGd() => Bdgd().Table("UGBT_tab", Row(("CTMT", "F1"), ("CEG_GD", "GD1"), ("PAC", "UC1"), ("UNI_TR_MT", "T1"),
+            ("POT_INST", "5"), ("FAS_CON", "BN"), ("TEN_CON", "10"), ("SIT_ATIV", "AT")));
+        var (result, file) = Export(WithGd());
+        Assert.Contains("New \"generator.GD1\" phases=1 bus1=UC1.1.4 ", file("GD_BT.dss"));
+        Assert.Contains(result.Warnings, w => w.Contains("generator(s) moved", StringComparison.Ordinal));
+
+        var (_, original) = Export(WithGd(), new OpenDssExportOptions { RepairBtPhases = false });
+        Assert.Contains("New \"generator.GD1\" phases=1 bus1=UC1.2.4 ", original("GD_BT.dss"));
     }
 }

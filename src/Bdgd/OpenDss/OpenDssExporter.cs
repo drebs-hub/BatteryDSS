@@ -41,7 +41,9 @@ public sealed record FeederExport(string Feeder, string Folder, int Year, int Lo
 //  - BT phase repair (OpenDssExportOptions.RepairBtPhases, on by default): segments, switches and drops carry the
 //    conductors their loads need and that reach them, and loads on a conductor that does not reach their bus are
 //    moved to one that does (see BtPhaseRepair). With consistent data nothing changes. With it, a BT line also
-//    never has more phases than declared nodes (AX/BX/CX drops: 3 wires for "1.4" put a phantom conductor on node 3);
+//    never has more phases than declared nodes (AX/BX/CX drops: 3 wires for "1.4" put a phantom conductor on node 3).
+//    The existing BT GD gets the same treatment as the loads: a generator on a conductor that does not reach its
+//    bus leaves a floating node, and the power flow diverges as soon as the sun rises (Copel 823620382);
 //  - file names are simple (CircuitoMT.dss, CargasBT_DU01.dss, Master_DU01.dss...) in <output>/<feeder>/;
 //  - the technical-loss tables (TabelaPT), private BDGD (shapefiles) and ABNT transformer losses are not ported.
 public sealed partial class OpenDssExporter(BdgdGdb gdb, OpenDssExportOptions? options = null, Action<string>? log = null)
@@ -165,12 +167,13 @@ public sealed partial class OpenDssExporter(BdgdGdb gdb, OpenDssExportOptions? o
         BtPhaseRepair? repair = null;
         if (opt.RepairBtPhases)
         {
-            var btLoads = loadsBt.Where(l => !l.Isolated).Select(l => (l.Row, l.Entity + l.Name));
+            var btLoads = loadsBt.Where(l => !l.Isolated).Select(l => (l.Row, l.Entity + l.Name))
+                .Concat(ugbt.Where(r => !isolated.Contains(r.S("CEG_GD"))).Select(r => (r, GdKey(r.S("CEG_GD")))));
             repair = BuildRepair(trafos, isolated, ssdbt, unsebt, ramlig, btLoads);
             if (repair.LineNodes.Count + repair.Loads.Count > 0)
                 Warn($"BT conductors fixed (BDGD phases inconsistent with the network): {repair.LineNodes.Count} line(s), " +
-                     $"{repair.Loads.Count} load(s) moved to an available phase");
-            foreach (var key in repair.Unfixable) Warn($"Load.{key}: no conductor reaches its bus, kept as in the BDGD");
+                     $"{repair.Loads.Count} load(s)/generator(s) moved to an available phase");
+            foreach (var key in repair.Unfixable) Warn($"{key}: no conductor reaches its bus, kept as in the BDGD");
         }
 
         var folder = Path.Combine(outputRoot, feeder);
@@ -251,7 +254,7 @@ public sealed partial class OpenDssExporter(BdgdGdb gdb, OpenDssExportOptions? o
             }
 
         // ---- Existing distributed generation (written always; in the masters only when requested) ----
-        string Gd(BdgdRow r, bool mt) => GeneratorText(r, mt, kvBase, isolated, inactive, lineKv, phaseKv);
+        string Gd(BdgdRow r, bool mt) => GeneratorText(r, mt, kvBase, isolated, inactive, lineKv, phaseKv, repair);
         if (ugbt.Count > 0) Write("GD_BT", PvCurves(false).Concat(ugbt.Select(r => Gd(r, false))).Where(s => s.Length > 0));
         if (ugmt.Count > 0) Write("GD_MT", PvCurves(true).Concat(ugmt.Select(r => Gd(r, true))).Where(s => s.Length > 0));
 

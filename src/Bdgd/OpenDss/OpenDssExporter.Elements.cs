@@ -320,8 +320,10 @@ public sealed partial class OpenDssExporter
 
     // PVsystem.full_string: the existing GD as a Generator following a standard solar curve. Only the location is
     // reliable (the BDGD has no generation profile).
+    private static string GdKey(string ceg) => "Generator." + ceg;
+
     private static string GeneratorText(BdgdRow r, bool mt, double kvBase, HashSet<string> isolated, HashSet<string> inactive,
-        Dictionary<string, double> lineKv, Dictionary<string, double> phaseKv)
+        Dictionary<string, double> lineKv, Dictionary<string, double> phaseKv, BtPhaseRepair? repair)
     {
         string name = r.S("CEG_GD");
         if (isolated.Contains(name)) return "";
@@ -332,6 +334,8 @@ public sealed partial class OpenDssExporter
         double declared = BdgdCodes.Kv(r["TEN_CON"]) ?? double.NaN;
         if (phases == null || nodes == null || double.IsNaN(declared))
             return $"! generator.{name} left out: unknown FAS_CON or TEN_CON";
+        if (!mt && repair is not null && repair.Loads.TryGetValue(GdKey(name), out var moved))
+            (nodes, phases, conn) = (moved.Nodes, moved.Phases, moved.Conn);
 
         double kv;
         string daily;
