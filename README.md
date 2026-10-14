@@ -8,6 +8,9 @@ Estudo de geração distribuída (GD) e baterias no OpenDSS. Para um alimentador
 3. escolhe **baterias** (barra + modelo do catálogo) que eliminam a sobretensão **e** a subtensão
    com o **menor custo** (e, empatando, com menos baterias).
 
+Com `--caso-real`, o passo 2 é pulado: as baterias resolvem as violações que o alimentador **já tem**
+(veja [Caso real](#caso-real)).
+
 O alimentador pode vir de um `.dss` qualquer ou direto da **BDGD da ANEEL** (`.gdb` ou o `.zip`
 dos Dados Abertos), convertida para OpenDSS pela metodologia de perdas técnicas da ANEEL.
 
@@ -22,8 +25,13 @@ dotnet run --project src/ProjetoDSS -- <BDGD.gdb.zip> --alimentador <COD_ID>   (
 ```
 
 `--ajuda` lista todas as opções (limites de tensão, catálogo de baterias, tempo da otimização,
-dia típico e mês da BDGD etc.). `src/ProjetoDSS/catalogo_baterias.csv` é um exemplo de catálogo
+dia típico e mês da BDGD, número de threads etc.). `src/ProjetoDSS/catalogo_baterias.csv` é um exemplo de catálogo
 para `--catalogo`.
+
+Desempenho: a otimização tem limite de 30 min (`--tempo-max`) e simula 4 dias ao mesmo tempo
+(`--threads`; mais que isso costuma ficar mais lento, porque os motores disputam a memória do
+processador). O número de threads muda só o tempo, não o resultado. Em alimentadores com milhares de
+barras, uma conta linear pré-seleciona as 300 mais promissoras para a triagem (`--pre-selecao`).
 
 Na BDGD, o cadastro de fases nem sempre é coerente (ramal numa fase que o trecho de BT não tem,
 consumidor fase-neutro em ramal sem neutro, regulador com ligações diferentes em cada lado...). Isso
@@ -41,6 +49,31 @@ Dois cuidados com redes reais:
   fica acima de 1,05 pu sem nenhuma GD. Nesse caso a conversão limita automaticamente o alvo desses
   reguladores a 1,03 pu e avisa; os cadastrados até 1,05 pu ficam como estão. `--vreg-max <pu>`
   escolhe outro alvo máximo e `--vreg-max nenhum` mantém o cadastro.
+
+## Caso real
+
+```
+dotnet run --project src/ProjetoDSS -- <BDGD.gdb.zip> --alimentador <COD_ID> --caso-real
+```
+
+Sem adicionar GD, o programa aloca baterias para a sobretensão e a subtensão do caso base. A
+sobretensão que já existe precisa ser resolvida (no modo normal ela só "não pode piorar"); a
+subtensão crítica segue a regra acima. Sem sobretensão, as baterias carregam nas horas de menor
+demanda (madrugada) e descarregam nas de subtensão.
+
+Cuidados que apareceram nos testes com a Copel:
+
+- **Subtensão o dia todo** (ex.: das 8h às 22h) pede muita energia: a bateria pode melhorar a tensão
+  sem conseguir resolvê-la. Isso é um limite físico, não do programa.
+- **Reguladores:** a BDGD não traz a compensação de queda na linha dos reguladores. Com o alvo
+  limitado a 1,03 pu (ou mantido em 1,1), a tensão perto deles pode não representar a operação real;
+  para estudar o caso real, prefira alimentadores sem reguladores.
+- **GD da BDGD (`--gd-bdgd`):** na Copel há trafos com mais GD cadastrada que a própria potência
+  (ex.: 102 kW num trafo de 45 kVA). Sem modelar o desligamento dos inversores por sobretensão
+  (NBR 16149), o fluxo de potência não tem solução nesses alimentadores e o programa avisa que não
+  convergiu.
+
+## Resultados
 
 Os resultados ficam em `saida/<circuito ou alimentador>/`: comparações em CSV (abrem no Excel),
 gráficos de perfil de tensão em HTML, a lista de baterias escolhidas e, para a BDGD, o circuito

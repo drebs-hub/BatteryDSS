@@ -131,6 +131,11 @@ public static class Config
     // absorve com tensão alta, sem gastar energia armazenada. A potência ativa tem prioridade.
     public static bool VoltVar { get; set; } = true;
 
+    // CASO REAL: em vez de aumentar a GD até violar, aloca as baterias direto no caso base, para as violações
+    // que o circuito já tem (com --gd-bdgd, inclusive as da GD que já existe na BDGD). A sobretensão do caso base
+    // passa a ser resolvida em vez de só "não piorar"; a subtensão crítica segue a regra de sempre.
+    public static bool CasoReal { get; set; }
+
     // Multiplica a GD do ponto de quebra antes de alocar baterias (1.0 = exatamente no ponto de quebra).
     public static double MultiplicadorGdEtapa3 { get; set; } = 1.0;
 
@@ -176,6 +181,8 @@ public static class Config
                                    da fonte e do secundário da subestação; "nenhuma" para não ignorar)
           --catalogo <arquivo.csv> catálogo de baterias: colunas Id;kW;kWh;Custo[;kVA] (padrão: interno)
           --multiplicador <x>      GD da etapa 3 = x vezes a GD do ponto de quebra (padrão 1,0)
+          --caso-real              não adiciona GD: aloca baterias para as violações que o circuito já tem
+                                   (sobre e subtensão do caso base; com --gd-bdgd, inclui a GD da BDGD)
 
         Otimizador (1º menor custo, 2º menos baterias):
           --tempo-max <min>        limite de tempo da otimização (padrão 30)
@@ -226,6 +233,7 @@ public static class Config
                     case "--threads": Threads = Math.Max(1, (int)Numero(Valor(), a)); break;
                     case "--passo": PassoFator = Numero(Valor(), a); break;
                     case "--max-baterias": MaxBaterias = (int)Numero(Valor(), a); break;
+                    case "--caso-real": CasoReal = true; break;
                     case "--multiplicador": MultiplicadorGdEtapa3 = Numero(Valor(), a); break;
                     case "--catalogo": Catalogo = LerCatalogo(Valor()); break;
                     case "--alimentador": Alimentador = Valor(); break;

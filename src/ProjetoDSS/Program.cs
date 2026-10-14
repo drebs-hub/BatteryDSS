@@ -24,6 +24,7 @@ Console.WriteLine(Config.VminUsuario
     : $"Limites:  {Config.LimiteInferiorPu:F2} (MT) / {Config.LimiteInferiorBtPu:F2} (BT) a {Config.LimiteSuperiorPu:F2} pu (PRODIST)");
 Console.WriteLine($"Folga:    {Config.ToleranciaPioraPu:F4} pu (barras que já violam sem GD)");
 Console.WriteLine($"Threads:  {Config.Threads} simulações em paralelo");
+if (Config.CasoReal) Console.WriteLine("Modo:     caso real (baterias para as violações que já existem, sem GD adicionada)");
 
 var sim = new Simulador();
 var motores = new Motores(sim, Config.Threads);   // simulações em paralelo (varredura, busca binária, triagem, baterias)
@@ -90,6 +91,12 @@ int Executar()
                 texto = $"  {barra}: {v:F4} pu  -> saída do regulador {reguladas[barra]}; fica fora do critério " +
                         "(revise o ajuste dele no .dss)";
             }
+            else if (Config.CasoReal)
+            {
+                // Caso real: a sobretensão que já existe é o problema a resolver (nada é relaxado)
+                if (v <= Config.LimiteSuperiorPu) continue;
+                texto = $"  {barra}: {v:F4} pu  -> sobretensão do caso real: as baterias precisam resolvê-la";
+            }
             else
             {
                 Config.LimiteSuperiorBase[barra] = v + Config.ToleranciaPioraPu;
@@ -130,7 +137,20 @@ int Executar()
         }
     }
     if (recalcular) casoBase = sim.SimularDia(0);   // recalcula o excesso com os novos limites
-    Relatorios.Imprimir("CASO BASE (sem GD)", casoBase);
+    Relatorios.Imprimir(Config.CasoReal ? "CASO REAL (sem GD adicionada)" : "CASO BASE (sem GD)", casoBase);
+
+    // ---------- CASO REAL: baterias para as violações que já existem, sem a varredura de GD ----------
+    if (Config.CasoReal)
+    {
+        if (casoBase.ExcessoSup <= 0 && casoBase.ExcessoInf <= 0)
+        {
+            Console.WriteLine("\nO caso real não tem violação a resolver" +
+                              (criticas.Count > 0 && !Config.ResolverSubtensaoCritica
+                                  ? " (a subtensão crítica fica de fora; use --resolver-subtensao-critica)." : "."));
+            return 0;
+        }
+        return AlocarBaterias(casoBase, casoBase, 0);
+    }
 
     // ---------- ETAPA 2a: AUMENTAR A GD ATÉ VIOLAR O LIMITE (varredura grossa) ----------
     Console.WriteLine("\n===== VARREDURA DE PENETRAÇÃO DE GD =====");
@@ -175,7 +195,15 @@ int Executar()
     double fatorEtapa3 = quebra.Fator * Config.MultiplicadorGdEtapa3;
     var cenario = Config.MultiplicadorGdEtapa3 == 1.0 ? quebra : sim.SimularDia(fatorEtapa3);
     Relatorios.Imprimir($"ETAPA 3 — CENÁRIO PARA ALOCAÇÃO DE BATERIAS ({Config.MultiplicadorGdEtapa3:F2} x ponto de quebra)", cenario);
+    return AlocarBaterias(casoBase, cenario, fatorEtapa3);
+}
 
+// Escolhe as baterias para o cenário (o da etapa 3, com GD, ou no caso real o próprio caso base) e exporta
+// as comparações e os perfis de tensão
+int AlocarBaterias(ResultadoDia casoBase, ResultadoDia cenario, double fatorEtapa3)
+{
+    bool casoReal = Config.CasoReal;
+    string nomeCenario = casoReal ? "Caso real" : "Com GD";
     sim.Despacho = Despacho.APartirDe(cenario);
     Console.WriteLine($"Despacho: carga prioritária [{string.Join(", ", sim.Despacho.HorasCarga)}] " +
                       $"| carga extra [{string.Join(", ", sim.Despacho.HorasCargaExtra.Order())}] " +
@@ -195,7 +223,7 @@ int Executar()
 
     // Se o catálogo não consegue resolver as duas, mostra também a solução mais barata que resolve
     // a sobretensão sem piorar a subtensão (para não sair sem nenhuma resposta útil)
-    if (!solucao.Viavel)
+    if (!solucao.Viavel && cenario.ExcessoSup > 0)
     {
         Console.WriteLine("\nNão foi possível resolver sobretensão e subtensão juntas; buscando a solução só para a sobretensão.");
         solucoes.Add(otimizador.Resolver("Só sobretensão (alternativa)", exigirSubtensao: false, cenario));
@@ -204,30 +232,31 @@ int Executar()
     Relatorios.ImprimirSolucoes([.. solucoes]);
 
     var final = solucoes.FirstOrDefault(s => s.Viavel) ?? solucao;
-    Relatorios.CompararResumo("ETAPA 3: SEM GD x COM GD x COM BATERIAS", "comparacao_resumo_baterias.csv",
-        [("Sem GD", casoBase), ("Com GD", cenario), .. solucoes.Select(s => ($"Bat.: {s.Nome}", s.Resultado))]);
-    Relatorios.CompararHoras($"PERFIL HORÁRIO: COM GD x COM BATERIAS ({final.Nome})", "comparacao_horaria_baterias.csv",
-        ("Com GD", cenario), ("Com baterias", final.Resultado));
+    (string, ResultadoDia)[] antes = casoReal ? [("Caso real", casoBase)] : [("Sem GD", casoBase), ("Com GD", cenario)];
+    Relatorios.CompararResumo(casoReal ? "CASO REAL x COM BATERIAS" : "ETAPA 3: SEM GD x COM GD x COM BATERIAS",
+        "comparacao_resumo_baterias.csv", [.. antes, .. solucoes.Select(s => ($"Bat.: {s.Nome}", s.Resultado))]);
+    Relatorios.CompararHoras($"PERFIL HORÁRIO: {nomeCenario.ToUpperInvariant()} x COM BATERIAS ({final.Nome})",
+        "comparacao_horaria_baterias.csv", (nomeCenario, cenario), ("Com baterias", final.Resultado));
 
     // Perfis com baterias: na hora de sobretensão (dia) e na de subtensão (noite)
-    string nomeBat = $"Com GD + baterias ({final.Baterias.Count})";
+    string nomeBat = $"{nomeCenario} + baterias ({final.Baterias.Count})";
+    string doCenario = casoReal ? "do caso real" : "do cenário com GD";
     foreach (var (arquivo, hora, quando) in new[] { ("perfil_baterias_dia", cenario.HoraVMax, "sobretensão"),
                                                      ("perfil_baterias_noite", cenario.HoraVMin, "subtensão") })
     {
-        var perfis = new[]
-        {
-            PerfilNaHora("Sem GD", 0, null, hora),
-            PerfilNaHora($"Com GD ({cenario.KwGd:F0} kWp)", fatorEtapa3, null, hora),
-            PerfilNaHora(nomeBat, fatorEtapa3, final.Baterias, hora),
-        };
+        Perfil[] perfis = casoReal
+            ? [PerfilNaHora("Caso real", 0, null, hora), PerfilNaHora(nomeBat, 0, final.Baterias, hora)]
+            : [PerfilNaHora("Sem GD", 0, null, hora),
+               PerfilNaHora($"Com GD ({cenario.KwGd:F0} kWp)", fatorEtapa3, null, hora),
+               PerfilNaHora(nomeBat, fatorEtapa3, final.Baterias, hora)];
         Relatorios.ExportarPerfil(arquivo + ".csv", perfis);
         GraficoPerfil.Gerar(Path.Combine(Config.PastaSaida, arquivo + ".html"),
-            $"Hora {hora}h (pior {quando} do cenário com GD) · baterias: {final.Nome}, R$ {final.Custo:N0}",
+            $"Hora {hora}h (pior {quando} {doCenario}) · baterias: {final.Nome}, R$ {final.Custo:N0}",
             perfis, final.Baterias);
     }
 
     Console.WriteLine($"\nSaídas exportadas em {Config.PastaSaida}");
-    Console.WriteLine("Gráficos: perfil_tensao.html, perfil_baterias_dia.html, perfil_baterias_noite.html");
+    Console.WriteLine("Gráficos: " + (casoReal ? "" : "perfil_tensao.html, ") + "perfil_baterias_dia.html, perfil_baterias_noite.html");
     return 0;
 }
 

@@ -52,17 +52,29 @@ public record Bateria(string Barra, ModeloBateria Modelo);
 // - carga prioritária: horas de sobretensão; extra: demais horas de sol;
 // - descarga prioritária: horas de subtensão; extra: demais horas sem GD. Descarregar só nas horas
 //   exatas de subtensão não basta: a descarga mexe nos taps dos reguladores e a subtensão "pula" de hora.
+// Sem sobretensão nem GD (caso real só com subtensão), a carga é nas horas de menor demanda da subestação.
 public record Despacho(int[] HorasCarga, int[] HorasCargaExtra, int[] HorasDescarga, int[] HorasDescargaExtra)
 {
+    const int HorasDeVale = 6;
+
     public static Despacho APartirDe(ResultadoDia r)
     {
         var carga = r.Horas.Where(h => h.ExcessoSup > 0).Select(h => h.Hora).ToArray();
         var descarga = r.Horas.Where(h => h.ExcessoInf > 0 && !carga.Contains(h.Hora))
                               .Select(h => h.Hora).ToArray();
-        var descargaExtra = r.Horas.Where(h => h.PGdKw < 1e-3 && !carga.Contains(h.Hora) && !descarga.Contains(h.Hora))
-                                   .Select(h => h.Hora).ToArray();
         var cargaExtra = r.Horas.Where(h => h.PGdKw >= 1e-3 && !carga.Contains(h.Hora) && !descarga.Contains(h.Hora))
                                 .Select(h => h.Hora).ToArray();
+        if (carga.Length == 0 && cargaExtra.Length == 0)
+        {
+            // A bateria precisa carregar em algum momento: nas horas sem subtensão (ou com a menor, se ela
+            // ocorre o dia todo) e, entre essas, nas de menor demanda
+            cargaExtra = r.Horas.OrderBy(h => h.SomaExcInf).ThenBy(h => h.PSubKw).Take(HorasDeVale)
+                                .Select(h => h.Hora).Order().ToArray();
+            descarga = descarga.Except(cargaExtra).ToArray();
+        }
+        var descargaExtra = r.Horas.Where(h => h.PGdKw < 1e-3 && !carga.Contains(h.Hora) && !descarga.Contains(h.Hora)
+                                               && !cargaExtra.Contains(h.Hora))
+                                   .Select(h => h.Hora).ToArray();
         return new Despacho(carga, cargaExtra, descarga, descargaExtra);
     }
 
