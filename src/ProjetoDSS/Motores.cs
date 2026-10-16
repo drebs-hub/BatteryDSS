@@ -10,6 +10,12 @@ namespace ProjetoDSS;
 // varredura já achou a violação) são só trabalho a mais, nunca mudam a resposta.
 //
 // O motor principal é o Simulador do programa; os demais são criados na primeira vez que fazem falta.
+//
+// Circuitos com InvControl (o volt-var dos inversores das baterias) só rodam no motor principal: nos motores
+// criados com DSS.NewContext, o InvControl do OpenDSS (dss_sharp 0.14.4) dá "Access violation" de vez em
+// quando, mesmo sem nada rodando em paralelo (Copel 846680007 com 9 baterias: ~1 falha em 15 dias simulados
+// num motor extra, nenhuma em 30 no principal; sem volt-var, nenhuma em 30 no motor extra). Com o volt-var
+// ligado (padrão), as simulações com baterias ficam em sequência; --sem-voltvar as deixa em paralelo.
 public sealed class Motores
 {
     // Pilha de cada thread de simulação: folga para a recursão do OpenDSS em circuitos grandes
@@ -27,6 +33,11 @@ public sealed class Motores
 
     public int Quantidade { get; }
 
+    // Simulações com baterias podem usar mais de um motor? (veja o InvControl acima)
+    public bool BateriasEmParalelo => !Config.VoltVar;
+
+    static bool TemInvControl(IReadOnlyList<Bateria>? baterias) => Config.VoltVar && baterias is { Count: > 0 };
+
     public readonly record struct Caso(double Fator, IReadOnlyList<Bateria>? Baterias = null);
 
     // Resultado de um caso: o dia simulado ou o erro que a simulação sequencial teria lançado
@@ -38,24 +49,27 @@ public sealed class Motores
     // Simula todos os casos, distribuídos entre os motores. A ordem da saída é a ordem dos casos.
     public Saida[] Simular(IReadOnlyList<Caso> casos)
     {
-        var (dias, erros) = Distribuir(casos.Count, (sim, i) => sim.SimularDia(casos[i].Fator, casos[i].Baterias));
+        var (dias, erros) = Distribuir(casos.Count, (sim, i) => sim.SimularDia(casos[i].Fator, casos[i].Baterias),
+                                       i => TemInvControl(casos[i].Baterias));
         return [.. dias.Select((r, i) => new Saida(r, erros[i]))];
     }
 
     // Executa as tarefas 0..n-1 nos motores (cada motor pega a próxima da fila quando termina a sua).
-    // Devolve o resultado de cada tarefa ou a exceção que ela lançou.
-    (T?[] Resultados, Exception?[] Erros) Distribuir<T>(int n, Func<Simulador, int, T> tarefa)
+    // As tarefas marcadas em soNoPrincipal só rodam no motor principal. Devolve o resultado de cada
+    // tarefa ou a exceção que ela lançou.
+    (T?[] Resultados, Exception?[] Erros) Distribuir<T>(int n, Func<Simulador, int, T> tarefa, Func<int, bool> soNoPrincipal)
     {
         var resultados = new T?[n];
         var erros = new Exception?[n];
-        int usar = Math.Min(Quantidade, n);
+        var exclusivas = new ConcurrentQueue<int>(Enumerable.Range(0, n).Where(soNoPrincipal));
+        var fila = new ConcurrentQueue<int>(Enumerable.Range(0, n).Where(i => !soNoPrincipal(i)));
+        int usar = Math.Min(Quantidade, Math.Max(1, fila.Count));
         while (motores.Count < usar) motores.Add(principal.NovoMotor());
         foreach (var m in motores) m.Despacho = principal.Despacho;
 
-        var fila = new ConcurrentQueue<int>(Enumerable.Range(0, n));
         void Trabalhar(Simulador sim)
         {
-            while (fila.TryDequeue(out int i))
+            while ((sim == principal && exclusivas.TryDequeue(out int i)) || fila.TryDequeue(out i))
             {
                 try { resultados[i] = tarefa(sim, i); }
                 catch (Exception e) { erros[i] = e; }
@@ -149,7 +163,7 @@ public sealed class Motores
         {
             int inicio = t * barras.Count / trechos, fim = (t + 1) * barras.Count / trechos;
             return sim.SondarHoras(fator, baterias, horas, barras.Skip(inicio).Take(fim - inicio).ToList(), kwSonda);
-        });
+        }, _ => TemInvControl(baterias));
 
         if (erros.FirstOrDefault(e => e is not null) is { } erro) throw erro;
         var pontos = new Dictionary<string, double>();

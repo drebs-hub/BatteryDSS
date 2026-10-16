@@ -28,9 +28,11 @@ dotnet run --project src/ProjetoDSS -- <BDGD.gdb.zip> --alimentador <COD_ID>   (
 dia típico e mês da BDGD, número de threads etc.). `src/ProjetoDSS/catalogo_baterias.csv` é um exemplo de catálogo
 para `--catalogo`.
 
-Desempenho: a otimização tem limite de 30 min (`--tempo-max`) e simula 4 dias ao mesmo tempo
+Desempenho: a otimização tem limite de 30 min (`--tempo-max`) e simula até 4 dias ao mesmo tempo
 (`--threads`; mais que isso costuma ficar mais lento, porque os motores disputam a memória do
-processador). O número de threads muda só o tempo, não o resultado. Em alimentadores com milhares de
+processador). O número de threads muda só o tempo, não o resultado. Com o volt-var dos inversores
+(padrão), as simulações com baterias rodam uma de cada vez: o InvControl do OpenDSS falha de vez em
+quando nos motores extras (`--sem-voltvar` libera o paralelismo). Em alimentadores com milhares de
 barras, uma conta linear pré-seleciona as 300 mais promissoras para a triagem (`--pre-selecao`).
 
 Na BDGD, o cadastro de fases nem sempre é coerente (ramal numa fase que o trecho de BT não tem,

@@ -26,6 +26,8 @@ namespace ProjetoDSS;
 // que muda é que as próximas opções da fila são simuladas antes, todas ao mesmo tempo (Antecipar), e
 // ficam guardadas até a vez delas. Uma simulação antecipada só "conta" (vira incumbente, entra nas
 // estatísticas) quando o algoritmo chega nela; as que ele não chega a usar são descartadas.
+// Com o volt-var ligado (padrão), as simulações com baterias só rodam no motor principal (veja Motores)
+// e não há antecipação.
 public class OtimizadorBaterias
 {
     readonly Motores motores;
@@ -47,6 +49,7 @@ public class OtimizadorBaterias
 
     // Triagem parcial em redes grandes (veja Triar)
     List<string>? conjuntoPromissor;
+    readonly HashSet<string> triadasSoNoConjunto = new();   // estados cuja triagem foi só no conjunto promissor
     double excessoNaTriagemCompleta;
 
     // Estatísticas de cada Resolver (o cache de simulações continua valendo entre eles)
@@ -130,7 +133,7 @@ public class OtimizadorBaterias
         Console.WriteLine($"   {avaliacoes} simulações + {triagens} triagens " +
                           $"(simulações: {tempoSimulacao.Elapsed.TotalSeconds:F0} s, triagem: {tempoTriagem.Elapsed.TotalSeconds:F0} s) " +
                           $"em {relogio.Elapsed.TotalSeconds:F0} s" +
-                          (motores.Quantidade > 1 ? $" | {motores.Quantidade} motores em paralelo, {descartadas} simulações antecipadas sem uso" : ""));
+                          (motores.Quantidade > 1 && motores.BateriasEmParalelo ? $" | {motores.Quantidade} motores em paralelo, {descartadas} simulações antecipadas sem uso" : ""));
 
         return incumbente is not null
             ? new Solucao(nome, Ordenar(incumbente), resIncumbente!, true)
@@ -183,6 +186,17 @@ public class OtimizadorBaterias
                     }
                     else semMelhora++;
                 }
+            }
+
+            // Nada ajudou, mas só o conjunto promissor foi sondado: a violação que sobrou pode estar em outra
+            // região da rede (ex.: vários circuitos de BT, cada um com a sua queda). Antes de desistir, refaz a
+            // triagem completa neste estado e tenta o passo de novo.
+            if (opcoes.Count == 0 && !podado && triadasSoNoConjunto.Remove(Chave(atual)))
+            {
+                if (log) Console.WriteLine("   nada ajudou entre as barras promissoras; refazendo a triagem em todas as candidatas");
+                cacheTriagem.Remove(Chave(atual));
+                conjuntoPromissor = null;
+                continue;
             }
 
             if (opcoes.Count == 0)
@@ -333,7 +347,8 @@ public class OtimizadorBaterias
     // parte cara. Então só a triagem COMPLETA sonda todas; as seguintes sondam, de forma exata e no estado
     // atual, apenas o "conjunto promissor" (as 3 x CandidatasPorPasso melhores da última completa). A
     // triagem completa é refeita quando a violação cai abaixo da metade da que havia nela, porque o
-    // problema pode ter mudado de região (outra parte da rede passa a dominar).
+    // problema pode ter mudado de região (outra parte da rede passa a dominar), e também quando nada do
+    // conjunto ajuda (veja Construir).
     List<string> Triar(List<Bateria> atual, ResultadoDia resAtual)
     {
         if (Config.Paciencia <= 0 && candidatas.Count <= Config.CandidatasPorPasso) return candidatas;
@@ -345,6 +360,7 @@ public class OtimizadorBaterias
         double excesso = Excesso(resAtual);
         bool completa = !redeGrande || conjuntoPromissor is null || excesso < 0.5 * excessoNaTriagemCompleta;
         var sondadas = completa ? candidatas : conjuntoPromissor!;
+        if (!completa) triadasSoNoConjunto.Add(chave);
 
         triagens++;
         double kwSonda = catalogo[0].KW;
@@ -392,7 +408,7 @@ public class OtimizadorBaterias
     // cada Avaliar simula na hora, exatamente como antes.
     void Antecipar(IEnumerable<List<Bateria>> conjuntos)
     {
-        if (motores.Quantidade <= 1 || TempoEsgotado()) return;
+        if (motores.Quantidade <= 1 || !motores.BateriasEmParalelo || TempoEsgotado()) return;
         var novos = new List<(string Chave, List<Bateria> Baterias)>();
         var vistas = new HashSet<string>();
         foreach (var c in conjuntos)
