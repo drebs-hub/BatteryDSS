@@ -44,6 +44,8 @@ public sealed record FeederExport(string Feeder, string Folder, int Year, int Lo
 //    never has more phases than declared nodes (AX/BX/CX drops: 3 wires for "1.4" put a phantom conductor on node 3).
 //    The existing BT GD gets the same treatment as the loads: a generator on a conductor that does not reach its
 //    bus leaves a floating node, and the power flow diverges as soon as the sun rises (Copel 823620382);
+//  - optional existing-GD adjustments, off by default (OpenDssExportOptions.GdPeakFraction, GdPowerFactor,
+//    MtGdPowerInWatts): the peak share of POT_INST, the pf, and UGMT POT_INST in W (Copel), detected from the energy;
 //  - file names are simple (CircuitoMT.dss, CargasBT_DU01.dss, Master_DU01.dss...) in <output>/<feeder>/;
 //  - the technical-loss tables (TabelaPT), private BDGD (shapefiles) and ABNT transformer losses are not ported.
 public sealed partial class OpenDssExporter(BdgdGdb gdb, OpenDssExportOptions? options = null, Action<string>? log = null)
@@ -57,6 +59,7 @@ public sealed partial class OpenDssExporter(BdgdGdb gdb, OpenDssExportOptions? o
 
     // Tables shared by all the feeders, read once.
     private List<BdgdRow>? segcon, eqtrmt, eqre;
+    private bool? ugmtInWatts;
     private List<Curve>? curves;
     private (string Code, int Year, string Month)? baseInfo;
 
@@ -254,7 +257,12 @@ public sealed partial class OpenDssExporter(BdgdGdb gdb, OpenDssExportOptions? o
             }
 
         // ---- Existing distributed generation (written always; in the masters only when requested) ----
-        string Gd(BdgdRow r, bool mt) => GeneratorText(r, mt, kvBase, isolated, inactive, lineKv, phaseKv, repair);
+        // Existing GD: share of POT_INST at the peak, pf, and UGMT POT_INST in W in some distributors (see the options)
+        double peak = opt.GdPeakFraction ?? 1, pf = opt.GdPowerFactor ?? 0.92;
+        bool mtWatts = ugmt.Count > 0 && (opt.MtGdPowerInWatts ?? UgmtInWatts(Warn));
+        if (mtWatts) Warn($"UGMT POT_INST read in W (divided by 1000): {ugmt.Count} MT generator(s)");
+        string Gd(BdgdRow r, bool mt) =>
+            GeneratorText(r, mt, kvBase, isolated, inactive, lineKv, phaseKv, repair, peak * (mt && mtWatts ? 0.001 : 1), pf);
         if (ugbt.Count > 0) Write("GD_BT", PvCurves(false).Concat(ugbt.Select(r => Gd(r, false))).Where(s => s.Length > 0));
         if (ugmt.Count > 0) Write("GD_MT", PvCurves(true).Concat(ugmt.Select(r => Gd(r, true))).Where(s => s.Length > 0));
 
@@ -376,6 +384,17 @@ public sealed partial class OpenDssExporter(BdgdGdb gdb, OpenDssExportOptions? o
     }
 
     private static double TotalEnergy(BdgdRow r) => Energy.Sum(r.D0);
+
+    // Whether UGMT POT_INST is in W, from the whole layer (once): median of annual energy (kWh) over POT_INST below 50
+    private bool UgmtInWatts(Action<string> warn)
+    {
+        if (ugmtInWatts is bool known) return known;
+        var ratios = BdgdTable.Read(gdb, "UGMT_tab", ["POT_INST", .. Energy], null, warn)
+            .Select(r => (Pot: r.D0("POT_INST"), Energy: TotalEnergy(r)))
+            .Where(x => x.Pot > 0 && x.Energy > 0).Select(x => x.Energy / x.Pot).Order().ToList();
+        ugmtInWatts = ratios.Count > 0 && ratios[ratios.Count / 2] < 50;
+        return ugmtInWatts.Value;
+    }
 
     // MT segments carry no neutral: a phase-to-neutral MT connection ("3.4") closes through the ground ("3.0").
     private static string GroundedMtNeutral(string nodes) => nodes.Replace('4', '0');

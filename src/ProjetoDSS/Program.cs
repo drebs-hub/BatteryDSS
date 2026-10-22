@@ -23,6 +23,7 @@ Console.WriteLine(Config.VminUsuario
     ? $"Limites:  {Config.LimiteInferiorPu:F3} a {Config.LimiteSuperiorPu:F3} pu"
     : $"Limites:  {Config.LimiteInferiorPu:F2} (MT) / {Config.LimiteInferiorBtPu:F2} (BT) a {Config.LimiteSuperiorPu:F2} pu (PRODIST)");
 Console.WriteLine($"Folga:    {Config.ToleranciaPioraPu:F4} pu (barras que já violam sem GD)");
+if (Config.VFontePu is double vFonte) Console.WriteLine($"Fonte:    {vFonte:F3} pu (--vfonte, no lugar da do circuito)");
 Console.WriteLine($"Threads:  {Config.Threads} simulações em paralelo");
 if (Config.CasoReal) Console.WriteLine("Modo:     caso real (baterias para as violações que já existem, sem GD adicionada)");
 

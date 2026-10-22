@@ -19,6 +19,10 @@ public static class ConversaoBdgd
             IncludeDistributedGeneration = Config.IncluirGdBdgd,
             RepairBtPhases = Config.AjustarFasesBt,
             MaxRegulatorTargetPu = Config.VregMaxPu,
+            // GD existente: pico realista e fp 1; a unidade do POT_INST da UGMT (kW ou W) é detectada pela energia
+            GdPeakFraction = Config.FracaoPicoGd,
+            GdPowerFactor = 1,
+            MtGdPowerInWatts = null,
         };
         // Automático: só os reguladores cadastrados acima do limite superior são limitados (veja Config.VregAutomatico)
         if (Config.VregAutomatico)
@@ -44,7 +48,8 @@ public static class ConversaoBdgd
         Console.WriteLine($"Convertido em {(DateTime.Now - inicio).TotalSeconds:F1} s: {r.Loads} consumidores, " +
                           $"{r.Warnings.Count} aviso(s); arquivos em {r.Folder}");
         Console.WriteLine($"Dia típico: {Config.TipoDia} de {Config.Mes:00}/{r.Year} | GD existente da BDGD: " +
-                          (Config.IncluirGdBdgd ? "incluída" : "não incluída (use --gd-bdgd)"));
+                          (Config.IncluirGdBdgd ? $"incluída, pico de {Config.FracaoPicoGd:P0} da potência instalada (--gd-pico)"
+                                                : "não incluída (use --gd-bdgd)"));
         if (r.CappedRegulators > 0)
             Console.WriteLine($"Reguladores: {r.CappedRegulators} cadastrado(s) com alvo acima de " +
                               $"{opcoes.RegulatorCapAbovePu ?? opcoes.MaxRegulatorTargetPu:F2} pu; alvo limitado a {opcoes.MaxRegulatorTargetPu:F2} pu" +

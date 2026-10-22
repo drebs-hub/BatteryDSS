@@ -37,12 +37,14 @@ public record Perfil(string Nome, int Hora, List<PontoPerfil> Pontos, List<Trech
 // ---------- Baterias ----------
 
 // KVA: potência aparente do inversor (0 = igual ao kW). Acima do kW sobra capacidade para reativo
-// mesmo com a bateria em potência ativa máxima.
-public record ModeloBateria(string Id, double KW, double KWh, double Custo, double KVA = 0)
+// mesmo com a bateria em potência ativa máxima. Fases: 3 (BESS trifásico, nas barras trifásicas) ou 1
+// (monofásica, fase-neutro, nas barras de BT com 1 ou 2 fases; veja Config.BateriasMonofasicas).
+public record ModeloBateria(string Id, double KW, double KWh, double Custo, double KVA = 0, int Fases = 3)
 {
     public double KvaInversor => KVA > 0 ? KVA : KW;
+    public bool Monofasica => Fases == 1;
 
-    public override string ToString() => $"{Id} ({KW:F0} kW / {KWh:F0} kWh)";
+    public override string ToString() => $"{Id} ({KW:F0} kW / {KWh:F0} kWh{(Monofasica ? ", monofásica" : "")})";
 }
 
 public record Bateria(string Barra, ModeloBateria Modelo);

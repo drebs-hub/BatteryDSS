@@ -33,7 +33,9 @@ public class OtimizadorBaterias
     readonly Motores motores;
     readonly double fator;
     readonly List<string> candidatas;
-    readonly ModeloBateria[] catalogo = Config.Catalogo.OrderBy(m => m.Custo).ToArray();
+    // Modelos monofásicos só entram com --monofasicas (e só nas barras monofásicas: veja Config.Compativel)
+    readonly ModeloBateria[] catalogo = Config.Catalogo.Where(m => Config.BateriasMonofasicas || !m.Monofasica)
+                                                       .OrderBy(m => m.Custo).ToArray();
     readonly Dictionary<string, ResultadoDia?> cache = new();
     readonly Dictionary<string, Motores.Saida> antecipadas = new();   // simuladas, ainda não usadas
     readonly Dictionary<string, List<string>> cacheTriagem = new();
@@ -133,7 +135,8 @@ public class OtimizadorBaterias
         Console.WriteLine($"   {avaliacoes} simulações + {triagens} triagens " +
                           $"(simulações: {tempoSimulacao.Elapsed.TotalSeconds:F0} s, triagem: {tempoTriagem.Elapsed.TotalSeconds:F0} s) " +
                           $"em {relogio.Elapsed.TotalSeconds:F0} s" +
-                          (motores.Quantidade > 1 && motores.BateriasEmParalelo ? $" | {motores.Quantidade} motores em paralelo, {descartadas} simulações antecipadas sem uso" : ""));
+                          (motores.Quantidade > 1 && motores.BateriasEmParalelo ? $" | {motores.Quantidade} motores em paralelo, {descartadas} simulações antecipadas sem uso" : "") +
+                          (Simulador.Reinicios > 0 ? $" | {Simulador.Reinicios} simulação(ões) repetida(s) por falha interna do OpenDSS" : ""));
 
         return incumbente is not null
             ? new Solucao(nome, Ordenar(incumbente), resIncumbente!, true)
@@ -165,7 +168,7 @@ public class OtimizadorBaterias
                 // superar a melhor nota deste modelo (a melhor costuma estar entre as primeiras)
                 double melhorDoModelo = 0;
                 int semMelhora = 0;
-                var barras = Triar(atual, resAtual);
+                var barras = Triar(atual, resAtual).Where(b => Config.Compativel(b, modelo)).ToList();
                 for (int k = 0; k < barras.Count; k++)
                 {
                     if (TempoEsgotado()) break;
@@ -251,11 +254,11 @@ public class OtimizadorBaterias
             if (melhorou) continue;
 
             // b) rebaixar na mesma barra (o primeiro modelo viável, do mais barato, é o melhor)
-            AnteciparMelhores(Indices(atual).SelectMany(i => catalogo.Where(m => m.Custo < atual[i].Modelo.Custo)
+            AnteciparMelhores(Indices(atual).SelectMany(i => MaisBaratos(atual[i].Barra, atual[i].Modelo.Custo)
                                                                      .Select(m => Trocar(atual, i, atual[i] with { Modelo = m }))), atual);
             foreach (int i in Indices(atual))
             {
-                foreach (var m in catalogo.Where(m => m.Custo < atual[i].Modelo.Custo))
+                foreach (var m in MaisBaratos(atual[i].Barra, atual[i].Modelo.Custo))
                 {
                     if (Tentar(Trocar(atual, i, atual[i] with { Modelo = m }), ref atual, ref resAtual, $"barra {atual[i].Barra}: {atual[i].Modelo.Id} -> {m.Id}")) { melhorou = true; break; }
                 }
@@ -271,10 +274,11 @@ public class OtimizadorBaterias
                 if (resResto is null) continue;
                 var barras = Triar(resto, resResto).Where(b => b != atual[i].Barra).Take(10).ToList();
                 AnteciparMelhores(catalogo.Where(m => m.Custo < atual[i].Modelo.Custo)
-                                          .SelectMany(m => barras.Select(b => (List<Bateria>)[.. resto, new Bateria(b, m)])), atual);
+                                          .SelectMany(m => barras.Where(b => Config.Compativel(b, m))
+                                                                 .Select(b => (List<Bateria>)[.. resto, new Bateria(b, m)])), atual);
                 foreach (var m in catalogo.Where(m => m.Custo < atual[i].Modelo.Custo))
                 {
-                    foreach (var barra in barras)
+                    foreach (var barra in barras.Where(b => Config.Compativel(b, m)))
                         if (Tentar([.. resto, new Bateria(barra, m)], ref atual, ref resAtual,
                                    $"{atual[i].Modelo.Id} da barra {atual[i].Barra} -> {m.Id} na barra {barra}"))
                         { melhorou = true; break; }
@@ -290,9 +294,9 @@ public class OtimizadorBaterias
             {
                 var resto = atual.Where(b => b.Barra != grupo.Key).ToList();
                 double custoBarra = grupo.Sum(b => b.Modelo.Custo);
-                AnteciparMelhores(catalogo.Where(m => m.Custo <= custoBarra)
+                AnteciparMelhores(MaisBaratos(grupo.Key, custoBarra, inclusive: true)
                                           .Select(m => (List<Bateria>)[.. resto, new Bateria(grupo.Key, m)]), atual);
-                foreach (var m in catalogo.Where(m => m.Custo <= custoBarra))
+                foreach (var m in MaisBaratos(grupo.Key, custoBarra, inclusive: true))
                     if (Tentar([.. resto, new Bateria(grupo.Key, m)], ref atual, ref resAtual,
                                $"barra {grupo.Key}: {string.Join(" + ", grupo.Select(b => b.Modelo.Id))} -> {m.Id}"))
                     { melhorou = true; break; }
@@ -311,10 +315,11 @@ public class OtimizadorBaterias
                     double custoPar = atual[i].Modelo.Custo + atual[j].Modelo.Custo;
                     var barras = new[] { atual[i].Barra, atual[j].Barra }.Concat(Triar(resto, resResto).Take(5)).Distinct().ToList();
                     AnteciparMelhores(catalogo.Where(m => m.Custo <= custoPar)
-                                              .SelectMany(m => barras.Select(b => (List<Bateria>)[.. resto, new Bateria(b, m)])), atual);
+                                              .SelectMany(m => barras.Where(b => Config.Compativel(b, m))
+                                                                     .Select(b => (List<Bateria>)[.. resto, new Bateria(b, m)])), atual);
                     foreach (var m in catalogo.Where(m => m.Custo <= custoPar))
                     {
-                        foreach (var barra in barras)
+                        foreach (var barra in barras.Where(b => Config.Compativel(b, m)))
                             if (Tentar([.. resto, new Bateria(barra, m)], ref atual, ref resAtual,
                                        $"fundidas {atual[i].Modelo.Id}@{atual[i].Barra} + {atual[j].Modelo.Id}@{atual[j].Barra} -> {m.Id}@{barra}"))
                             { melhorou = true; break; }
@@ -363,7 +368,7 @@ public class OtimizadorBaterias
         if (!completa) triadasSoNoConjunto.Add(chave);
 
         triagens++;
-        double kwSonda = catalogo[0].KW;
+        double kwSonda = catalogo.First(m => !m.Monofasica).KW;   // nas monofásicas, o Simulador usa o menor monofásico
         tempoTriagem.Start();
         var pontos = motores.Triagem(fator, atual, resAtual, sondadas, kwSonda, Config.CandidatasPorPasso);
         tempoTriagem.Stop();
@@ -448,6 +453,10 @@ public class OtimizadorBaterias
     static string Chave(List<Bateria> b) => string.Join("|", b.Select(x => $"{x.Barra}:{x.Modelo.Id}").Order());
     static IEnumerable<int> Indices(List<Bateria> b) => Enumerable.Range(0, b.Count);
     static List<Bateria> Sem(List<Bateria> b, params int[] fora) => b.Where((_, j) => !fora.Contains(j)).ToList();
+    // Modelos do catálogo que cabem na barra e custam menos que 'custo' (ou até 'custo', se inclusive)
+    IEnumerable<ModeloBateria> MaisBaratos(string barra, double custo, bool inclusive = false) =>
+        catalogo.Where(m => Config.Compativel(barra, m) && (m.Custo < custo || inclusive && m.Custo <= custo));
+
     static List<Bateria> Trocar(List<Bateria> b, int i, Bateria nova) => b.Select((x, j) => j == i ? nova : x).ToList();
     static List<Bateria> Ordenar(List<Bateria> b) => b.OrderBy(x => x.Barra).ThenBy(x => x.Modelo.Custo).ToList();
 }

@@ -131,4 +131,30 @@ public sealed class OpenDssExporterTests : IDisposable
         var (_, original) = Export(WithGd(), new OpenDssExportOptions { RepairBtPhases = false });
         Assert.Contains("New \"generator.GD1\" phases=1 bus1=UC1.2.4 ", original("GD_BT.dss"));
     }
+
+    // UGMT whose POT_INST is in W (50,000 = 50 kW: 300 kWh a year over 50,000 is far below any real capacity factor in kW)
+    // plus a UGBT; GdPeakFraction scales both, GdPowerFactor sets the pf. The defaults keep bdgd2opendss (POT_INST, pf 0.92).
+    private static TestGdb WithMtAndBtGd()
+    {
+        var mt = Row(("CTMT", "F1"), ("CEG_GD", "GDM"), ("PAC", "A"), ("POT_INST", "50000"), ("FAS_CON", "ABC"), ("TEN_CON", "49"),
+                     ("SIT_ATIV", "AT"));
+        for (int m = 1; m <= 12; m++) mt[$"ENE_{m:00}"] = m == 1 ? "300" : "0";
+        return Bdgd()
+            .Table("UGMT_tab", mt)
+            .Table("UGBT_tab", Row(("CTMT", "F1"), ("CEG_GD", "GDB"), ("PAC", "UC1"), ("UNI_TR_MT", "T1"), ("POT_INST", "10"),
+                                   ("FAS_CON", "AN"), ("TEN_CON", "10"), ("SIT_ATIV", "AT")));
+    }
+
+    [Fact]
+    public void Existing_gd_peak_fraction_power_factor_and_mt_watts()
+    {
+        var (result, file) = Export(WithMtAndBtGd(), new OpenDssExportOptions { GdPeakFraction = 0.5, GdPowerFactor = 1, MtGdPowerInWatts = null });
+        Assert.Contains("pf=1 kw=25 daily=default_pv_daily_mt", file("GD_MT.dss"));     // 50,000 W -> 50 kW, x 0.5
+        Assert.Contains("pf=1 kw=5 daily=default_pv_daily_bt", file("GD_BT.dss"));      // UGBT is in kW: 10 x 0.5
+        Assert.Contains(result.Warnings, w => w.Contains("UGMT POT_INST read in W", StringComparison.Ordinal));
+
+        var (_, padrao) = Export(WithMtAndBtGd());
+        Assert.Contains("pf=0.92 kw=50000 daily=default_pv_daily_mt", padrao("GD_MT.dss"));
+        Assert.Contains("pf=0.92 kw=10 daily=default_pv_daily_bt", padrao("GD_BT.dss"));
+    }
 }

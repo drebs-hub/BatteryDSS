@@ -6,7 +6,7 @@ public class NaoConvergiuException(string mensagem) : Exception(mensagem);
 
 public class Simulador
 {
-    readonly DSS dss;
+    DSS dss;
 
     public Simulador() : this(new DSS()) { }
 
@@ -18,11 +18,33 @@ public class Simulador
 
     // Outro motor OpenDSS independente (para simular em paralelo, veja Motores). Ele não muda a pasta
     // atual do processo ao compilar: com vários motores, um não pode mexer na pasta do outro.
-    public Simulador NovoMotor()
+    public Simulador NovoMotor() => new(NovoContexto()) { Despacho = Despacho };
+
+    static DSS NovoContexto()
     {
         var ctx = DSS.NewContext();
         ctx.AllowChangeDir = false;
-        return new Simulador(ctx) { Despacho = Despacho };
+        return ctx;
+    }
+
+    // FALHA INTERNA DO OPENDSS: o InvControl (volt-var das baterias) do dss_sharp 0.14.4 às vezes dá
+    // "Access violation" ao resolver, depois de muitos circuitos compilados no mesmo motor (Copel 846680006
+    // e 846680007; mais frequente nos motores extras, por isso Motores deixa o volt-var no principal). O
+    // motor fica inutilizável: ele é trocado por um novo e a simulação é repetida uma vez. Como toda
+    // simulação recompila o circuito do zero, a repetição dá o mesmo resultado que a original daria.
+    public static int Reinicios => reinicios;
+    static int reinicios;
+
+    T ComReinicio<T>(Func<T> simular)
+    {
+        try { return simular(); }
+        catch (Exception e) when (e.Message.Contains("Access violation", StringComparison.OrdinalIgnoreCase))
+        {
+            Interlocked.Increment(ref reinicios);
+            dss = NovoContexto();
+            dss.AllowEditor = false;
+            return simular();
+        }
     }
 
     // Todo número que vai para o OpenDSS passa por aqui: o Windows em pt-BR formata 14.376 como "14,376",
@@ -46,6 +68,7 @@ public class Simulador
         // Reguladores em cascata e circuitos grandes (milhares de barras) passam dos limites padrão do OpenDSS
         dss.Text.Command = "Set MaxControlIter=100";
         dss.Text.Command = "Set MaxIterations=100";
+        if (Config.VFontePu is double vFonte) Cmd($"Vsource.source.pu={vFonte}");   // --vfonte
         foreach (var elemento in Config.ElementosDesativados)
             dss.Text.Command = $"Disable {elemento}";
         AdicionarMedidor();
@@ -96,6 +119,11 @@ public class Simulador
     // Storage trifásico em modo "follow": segue a curva do Despacho (negativo = carrega, positivo = descarrega).
     // Ligado em delta (3 fios, como o inversor de um BESS): funciona em sistemas aterrados e também em
     // sistemas a 3 fios isolados (ex.: IEEE 37), onde a estrela aterrada impede a convergência.
+    //
+    // As baterias da mesma barra com a mesma autonomia (kWh/kW; então a mesma curva de despacho) viram UM
+    // elemento, com potência, energia e inversor somados: eletricamente é o mesmo, e vários InvControl
+    // empilhados na mesma barra fazem o OpenDSS dar "Access violation" (Copel 846680007 com 14 baterias, 6
+    // delas na mesma barra: 18 falhas em 30 dias simulados; agrupadas em 4 elementos, nenhuma).
     void AdicionarBaterias(IReadOnlyList<Bateria> baterias)
     {
         if (Despacho is null) throw new InvalidOperationException("Defina Simulador.Despacho antes de simular baterias.");
@@ -119,16 +147,24 @@ public class Simulador
             dss.Text.Command = $"New XYcurve.CurvaVoltVar npts=6 Xarray=[{x}] Yarray=[1 1 0 0 -1 -1]";
         }
 
-        for (int i = 0; i < baterias.Count; i++)
+        var grupos = baterias.GroupBy(b => (b.Barra, Autonomia: Math.Round(b.Modelo.KWh / b.Modelo.KW, 6), b.Modelo.Monofasica))
+                             .ToList();
+        for (int i = 0; i < grupos.Count; i++)
         {
-            var (barra, m) = baterias[i];
+            var g = grupos[i];
+            string barra = g.Key.Barra;
+            var m = g.First().Modelo;   // a curva de despacho (a mesma para todo o grupo)
+            double kw = g.Sum(b => b.Modelo.KW), kwh = g.Sum(b => b.Modelo.KWh), kva = g.Sum(b => b.Modelo.KvaInversor);
             circ.SetActiveBus(barra);
-            double kvLL = circ.ActiveBus.kVBase * Math.Sqrt(3);
+            double kvFase = circ.ActiveBus.kVBase;
             string nome = $"BAT{i + 1}_{barra}";
+            // Monofásica: entre a fase escolhida e o neutro (ou a terra, se a barra não tem o nó 4)
             // WattPriority: a potência ativa do despacho é respeitada; o reativo usa só a folga de kVA
-            string ligacao = Inv($"phases=3 conn=delta bus1={barra} kV={kvLL:F3}");
-            string potencia = Inv($"kWrated={m.KW} kWhrated={m.KWh} kva={m.KvaInversor}") + " " +
-                              Inv($"kvarMax={m.KvaInversor} kvarMaxAbs={m.KvaInversor} WattPriority=yes");
+            string ligacao = m.Monofasica
+                ? Inv($"phases=1 bus1={BusMonofasico(barra)} kV={kvFase:F4}")
+                : Inv($"phases=3 conn=delta bus1={barra} kV={kvFase * Math.Sqrt(3):F3}");
+            string potencia = Inv($"kWrated={kw} kWhrated={kwh} kva={kva}") + " " +
+                              Inv($"kvarMax={kva} kvarMaxAbs={kva} WattPriority=yes");
             string energia = Inv($"%reserve={Config.ReservaPct} %stored={socInicial[m.Id]:F3}") + " " +
                              Inv($"%EffCharge={Config.EficienciaPct} %EffDischarge={Config.EficienciaPct} %IdlingkW=0");
             dss.Text.Command = $"New Storage.{nome} {ligacao} {potencia} {energia} dispmode=follow daily=Despacho_{m.Id}";
@@ -139,21 +175,42 @@ public class Simulador
         }
     }
 
-    // Barras onde dá para instalar um BESS trifásico: têm as 3 fases e não são a referência da fonte
+    // Barras onde dá para instalar um BESS trifásico: têm as 3 fases e não são a referência da fonte.
+    // Com Config.BateriasMonofasicas, também as barras de BT com 1 ou 2 fases (uma bateria monofásica, na
+    // fase de menor tensão no caso base estático); a ligação de cada uma fica em Config.LigacaoMonofasica.
     public List<string> BarrasCandidatas()
     {
         MontarEResolverEstatico();
         var circ = dss.ActiveCircuit;
         var candidatas = new List<string>();
+        Config.LigacaoMonofasica.Clear();
         foreach (string barra in circ.AllBusNames)
         {
             if (Config.BarrasIgnoradas.Contains(NomeBarra(barra))) continue;
             circ.SetActiveBus(barra);
-            var nos = circ.ActiveBus.Nodes;
-            if (nos.Contains(1) && nos.Contains(2) && nos.Contains(3) && circ.ActiveBus.kVBase > 0)
+            var bus = circ.ActiveBus;
+            var nos = bus.Nodes;
+            if (bus.kVBase <= 0) continue;
+            if (nos.Contains(1) && nos.Contains(2) && nos.Contains(3))
                 candidatas.Add(NomeBarra(barra));
+            else if (Config.BateriasMonofasicas && bus.kVBase * Math.Sqrt(3) < 1.0)
+            {
+                var pu = bus.puVmagAngle;
+                var fases = Enumerable.Range(0, nos.Length).Where(k => nos[k] is >= 1 and <= 3).ToList();
+                if (fases.Count == 0) continue;
+                int fase = nos[fases.MinBy(k => pu[2 * k])];
+                Config.LigacaoMonofasica[NomeBarra(barra)] = (fase, nos.Contains(4));
+                candidatas.Add(NomeBarra(barra));
+            }
         }
         return candidatas;
+    }
+
+    // "barra.fase.4" (ou "barra.fase", ligada à terra, se a barra não tem o neutro explícito)
+    static string BusMonofasico(string barra)
+    {
+        var (fase, neutro) = Config.LigacaoMonofasica[barra];
+        return neutro ? $"{barra}.{fase}.4" : $"{barra}.{fase}";
     }
 
     // Barras com tensão imposta pelo próprio .dss, que não fazem sentido no critério de violação:
@@ -259,7 +316,10 @@ public class Simulador
 
     // Roda as 24 horas passo a passo e guarda, por hora e por barra, as tensões e potências.
     // pararNaHora deixa o circuito resolvido naquela hora (para exportar relatórios/perfil).
-    public ResultadoDia SimularDia(double fator, IReadOnlyList<Bateria>? baterias = null, int pararNaHora = 24)
+    public ResultadoDia SimularDia(double fator, IReadOnlyList<Bateria>? baterias = null, int pararNaHora = 24) =>
+        ComReinicio(() => SimularDiaUmaVez(fator, baterias, pararNaHora));
+
+    ResultadoDia SimularDiaUmaVez(double fator, IReadOnlyList<Bateria>? baterias, int pararNaHora)
     {
         double kwGd = MontarCircuito(fator, baterias);
         var circ = dss.ActiveCircuit;
@@ -406,8 +466,13 @@ public class Simulador
     // a sonda por cada barra e acumula peso x (redução relativa da violação). Depois desliga a sonda e
     // segue o dia normalmente.
     public Dictionary<string, double> SondarHoras(double fator, IReadOnlyList<Bateria> baterias,
-                                           List<(int hora, bool sobre, double peso)> horas,
-                                           IReadOnlyList<string> barras, double kwSonda)
+                                                  List<(int hora, bool sobre, double peso)> horas,
+                                                  IReadOnlyList<string> barras, double kwSonda) =>
+        ComReinicio(() => SondarHorasUmaVez(fator, baterias, horas, barras, kwSonda));
+
+    Dictionary<string, double> SondarHorasUmaVez(double fator, IReadOnlyList<Bateria> baterias,
+                                                 List<(int hora, bool sobre, double peso)> horas,
+                                                 IReadOnlyList<string> barras, double kwSonda)
     {
         var pontos = barras.ToDictionary(b => b, _ => 0.0);
         if (horas.Count == 0 || barras.Count == 0) return pontos;
@@ -416,6 +481,7 @@ public class Simulador
         var circ = dss.ActiveCircuit;
         IniciarDia();
         double kvarSonda = Config.VoltVar ? kwSonda : 0;
+        double kwSonda1 = KwSondaMonofasica, kvarSonda1 = Config.VoltVar ? kwSonda1 : 0;
         var criados = new HashSet<string>();
         int ultima = horas.Max(h => h.hora);
         MapaNos? mapa = null;
@@ -437,12 +503,27 @@ public class Simulador
             {
                 double e0 = sobre ? m0.SomaSup : m0.SomaInf;
                 if (e0 <= 0) continue;
-                string elemento = sobre ? "Load.Sonda" : "Generator.Sonda";
+                // Uma sonda trifásica (delta) para as barras trifásicas e uma monofásica (fase-neutro, com a
+                // potência do menor modelo monofásico) para as monofásicas; só uma fica ligada por vez
+                string? ligada = null;
                 foreach (var barra in barras)
                 {
                     double kv = Config.KvBaseLL.GetValueOrDefault(barra);
                     if (kv <= 0) continue;
-                    if (criados.Add(elemento))
+                    bool mono = Config.LigacaoMonofasica.ContainsKey(barra);
+                    string elemento = (sobre ? "Load.Sonda" : "Generator.Sonda") + (mono ? "1" : "");
+                    if (ligada is not null && ligada != elemento) Cmd($"{ligada}.enabled=no");
+                    ligada = elemento;
+                    if (mono)
+                    {
+                        double kvFase = kv / Math.Sqrt(3);
+                        if (criados.Add(elemento))
+                            dss.Text.Command = Inv($"New {elemento} phases=1 bus1={BusMonofasico(barra)} kV={kvFase:F4}") +
+                                               Inv($" kW={kwSonda1} kvar={kvarSonda1} model=1 vminpu=0.5 vmaxpu=1.5");
+                        else
+                            Cmd($"{elemento}.bus1={BusMonofasico(barra)} kV={kvFase:F4} enabled=yes");
+                    }
+                    else if (criados.Add(elemento))
                         dss.Text.Command = Inv($"New {elemento} phases=3 conn=delta bus1={barra} kV={kv:F4}") +
                                            Inv($" kW={kwSonda} kvar={kvarSonda} model=1 vminpu=0.5 vmaxpu=1.5");
                     else
@@ -455,7 +536,7 @@ public class Simulador
                     var m = mapa.Medir(circ.AllBusVmagPu);
                     pontos[barra] += peso * (e0 - (sobre ? m.SomaSup : m.SomaInf)) / e0;
                 }
-                Cmd($"{elemento}.enabled=no");
+                if (ligada is not null) Cmd($"{ligada}.enabled=no");
             }
             circ.Solution.ControlMode = modoControle;
         }
@@ -471,7 +552,12 @@ public class Simulador
     // É uma aproximação (as cargas não são lineares), por isso só escolhe quais barras vão para a sonda.
     public Dictionary<string, double> SensibilidadeLinear(double fator, IReadOnlyList<Bateria> baterias,
                                                           List<(int hora, bool sobre, double peso)> horas,
-                                                          IReadOnlyList<string> barras, double kwSonda)
+                                                          IReadOnlyList<string> barras, double kwSonda) =>
+        ComReinicio(() => SensibilidadeLinearUmaVez(fator, baterias, horas, barras, kwSonda));
+
+    Dictionary<string, double> SensibilidadeLinearUmaVez(double fator, IReadOnlyList<Bateria> baterias,
+                                                         List<(int hora, bool sobre, double peso)> horas,
+                                                         IReadOnlyList<string> barras, double kwSonda)
     {
         var pontos = barras.ToDictionary(b => b, _ => 0.0);
         if (horas.Count == 0 || barras.Count == 0) return pontos;
@@ -480,6 +566,7 @@ public class Simulador
         var circ = dss.ActiveCircuit;
         IniciarDia();
         var sonda = new System.Numerics.Complex(kwSonda, Config.VoltVar ? kwSonda : 0) * 1000 / 3;   // VA por ramo do delta
+        var sonda1 = new System.Numerics.Complex(KwSondaMonofasica, Config.VoltVar ? KwSondaMonofasica : 0) * 1000;   // VA, fase-neutro
         int ultima = horas.Max(h => h.hora);
         MapaNos? mapa = null;
         Dictionary<string, int>? indice = null;
@@ -544,6 +631,17 @@ public class Simulador
                 // A variação da violação é Re(soma de lambda_n x dI_n), com lambda = dV / escala.
                 foreach (var barra in barras)
                 {
+                    // Monofásica: puxa I = conj(S / (Vf - Vn)) da fase f para o neutro n (ou a terra)
+                    if (Config.LigacaoMonofasica.TryGetValue(barra, out var lig))
+                    {
+                        if (!indice.TryGetValue($"{barra}.{lig.Fase}", out int f) || pu0[f] <= 0) continue;
+                        int n = lig.Neutro && indice.TryGetValue(barra + ".4", out int nn) ? nn : -1;
+                        var vn = n >= 0 ? v0[n] : System.Numerics.Complex.Zero;
+                        var i1 = System.Numerics.Complex.Conjugate((sobre ? sonda1 : -sonda1) / (v0[f] - vn));
+                        var dv = (v1[f] - v0[f]) * -i1 + (n >= 0 ? (v1[n] - v0[n]) * i1 : System.Numerics.Complex.Zero);
+                        pontos[barra] += peso * -(dv / escala).Real / e0;
+                        continue;
+                    }
                     if (!indice.TryGetValue(barra + ".1", out int a) || !indice.TryGetValue(barra + ".2", out int b) ||
                         !indice.TryGetValue(barra + ".3", out int c)) continue;
                     if (pu0[a] <= 0 || pu0[b] <= 0 || pu0[c] <= 0) continue;   // barra desligada: a sonda não faria nada
@@ -561,6 +659,10 @@ public class Simulador
         }
         return pontos;
     }
+
+    // Potência da sonda nas barras monofásicas: a do menor modelo monofásico do catálogo
+    static double KwSondaMonofasica =>
+        Config.Catalogo.Where(m => m.Monofasica).OrderBy(m => m.Custo).Select(m => m.KW).FirstOrDefault(5);
 
     static System.Numerics.Complex[] Complexos(double[] reIm)
     {

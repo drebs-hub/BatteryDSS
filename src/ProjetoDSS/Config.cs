@@ -18,6 +18,10 @@ public static class Config
     public static string TipoDia { get; set; } = "DU";       // DU (dia útil), SA (sábado) ou DO (domingo/feriado)
     public static int Mes { get; set; } = 1;
     public static bool IncluirGdBdgd { get; set; }           // a GD que já existe na BDGD entra no caso "sem GD"
+    // GD da BDGD no pico solar: fração do POT_INST (o bdgd2opendss usa 1,0, a potência de placa; o pico real de um
+    // sistema FV fica bem abaixo: a energia injetada medida da Copel, espalhada pela curva do PVGIS, dá ~0,57). fp 1.
+    // Com 1,0, 9 de 9 alimentadores da Copel com GD testados não convergiam ao meio-dia; com 0,57, convergiram.
+    public static double FracaoPicoGd { get; set; } = 0.57;
     public static bool AjustarFasesBt { get; set; } = true;  // corrige fases da BT inconsistentes no cadastro
 
     // Alvo dos reguladores (TEN_REG). Algumas distribuidoras cadastram um alvo acima do limite PRODIST (a Copel
@@ -35,6 +39,12 @@ public static class Config
     // ~0,92–1,05 pu na baixa tensão (ex.: 220/127 V -> 202–231 V). O limite inferior é escolhido
     // pela tensão de base de cada barra, a menos que --vmin force um valor único.
     public static double LimiteSuperiorPu { get; set; } = 1.05;
+
+    // Tensão da fonte (pu) que substitui a do .dss. Na BDGD ela vem do TEN_OPE do alimentador, e a Copel
+    // cadastra 1,00 pu, enquanto o barramento da subestação costuma operar mais alto (o programa BDGD usa
+    // 1,03). O resultado depende muito disso: em 12 alimentadores da Copel, com 1,00 nenhum caso real foi
+    // resolvido por baterias; com 1,03, nove foram. null = a do .dss.
+    public static double? VFontePu { get; set; }
     public static double LimiteInferiorPu { get; set; } = 0.93;     // MT
     public static double LimiteInferiorBtPu { get; set; } = 0.92;   // BT
     public static bool VminUsuario { get; set; }
@@ -97,6 +107,25 @@ public static class Config
         new("BESS-1000", 1000, 2000, 4_400_000),
     ];
 
+    // BATERIAS MONOFÁSICAS (--monofasicas): além das barras trifásicas, as barras de BT com 1 ou 2 fases
+    // (ramais e pontas de rede monofásicos) recebem baterias monofásicas, ligadas entre a fase de menor
+    // tensão e o neutro. Servem para a subtensão de um consumidor no fim de um ramal monofásico, que uma
+    // bateria trifásica a montante só corrige elevando a tensão de uma região inteira. Se o catálogo não
+    // tiver modelos monofásicos (coluna Fases = 1), entram os abaixo. VALORES ILUSTRATIVOS (~R$ 3.200/kWh).
+    public static bool BateriasMonofasicas { get; set; }
+    public static ModeloBateria[] CatalogoMonofasico { get; } =
+    [
+        new("BESS-M5",   5, 10, 35_000, Fases: 1),
+        new("BESS-M10", 10, 20, 65_000, Fases: 1),
+        new("BESS-M15", 15, 30, 95_000, Fases: 1),
+    ];
+
+    // Barras monofásicas candidatas (preenchido pelo Simulador): fase da bateria e se a barra tem neutro (nó 4)
+    public static Dictionary<string, (int Fase, bool Neutro)> LigacaoMonofasica { get; } = new();
+
+    // Modelo trifásico só em barra trifásica; monofásico só em barra monofásica
+    public static bool Compativel(string barra, ModeloBateria m) => LigacaoMonofasica.ContainsKey(barra) == m.Monofasica;
+
     public const double ReservaPct = 20;        // SOC mínimo
     public const double EficienciaPct = 90;     // eficiência de carga e de descarga (cada uma)
 
@@ -158,6 +187,8 @@ public static class Config
           --dia <DU|SA|DO>         dia típico: útil, sábado ou domingo/feriado (padrão DU)
           --mes <1-12>             mês da energia das cargas (padrão 1)
           --gd-bdgd                inclui a GD já existente na BDGD no caso "sem GD" (padrão: não inclui)
+          --gd-pico <fração>       potência da GD da BDGD no pico solar, fração do POT_INST (padrão 0,57;
+                                   1 = potência de placa, como o bdgd2opendss)
           --vreg-max <pu|nenhum>   alvo dos reguladores (TEN_REG). Padrão automático: os cadastrados acima
                                    de 1,05 pu (a Copel usa 1,1, o que deixa a MT acima do limite sem GD)
                                    passam a 1,03 pu, e os demais ficam como cadastrados. Com um valor,
@@ -176,10 +207,14 @@ public static class Config
           --resolver-subtensao-critica  tenta resolver também a subtensão CRÍTICA que já existe sem GD
                                    (< 0,87 pu na BT, < 0,90 pu na MT). Padrão: essas barras só não podem
                                    piorar, porque pedem obra na rede e não bateria
+          --vfonte <pu>            tensão da fonte (subestação) no lugar da do .dss / TEN_OPE da BDGD
+                                   (ex.: 1,03; a Copel cadastra 1,00, o que costuma subestimar a tensão)
           --passo <fator>          incremento da GD na varredura, fração do kW das cargas (padrão 0,05)
           --ignorar <b1,b2,...>    barras fora do critério de violação (padrão: detecção automática
                                    da fonte e do secundário da subestação; "nenhuma" para não ignorar)
-          --catalogo <arquivo.csv> catálogo de baterias: colunas Id;kW;kWh;Custo[;kVA] (padrão: interno)
+          --catalogo <arquivo.csv> catálogo de baterias: colunas Id;kW;kWh;Custo[;kVA[;Fases]] (padrão: interno)
+          --monofasicas            também aloca baterias monofásicas nas barras de BT com 1 ou 2 fases
+                                   (catálogo: modelos com Fases = 1; sem eles, 5, 10 e 15 kW ilustrativos)
           --multiplicador <x>      GD da etapa 3 = x vezes a GD do ponto de quebra (padrão 1,0)
           --caso-real              não adiciona GD: aloca baterias para as violações que o circuito já tem
                                    (sobre e subtensão do caso base; com --gd-bdgd, inclui a GD da BDGD)
@@ -220,6 +255,10 @@ public static class Config
                         return false;
                     case "--saida": PastaSaida = Path.GetFullPath(Valor()); break;
                     case "--vmax": LimiteSuperiorPu = Numero(Valor(), a); break;
+                    case "--vfonte":
+                        VFontePu = Numero(Valor(), a);
+                        if (VFontePu is < 0.9 or > 1.1) throw new ArgumentException("--vfonte deve estar entre 0,9 e 1,1 pu.");
+                        break;
                     case "--vmin": LimiteInferiorPu = LimiteInferiorBtPu = Numero(Valor(), a); VminUsuario = true; break;
                     case "--folga": ToleranciaPioraPu = Numero(Valor(), a); break;
                     case "--tempo-max": TempoMaxMin = Numero(Valor(), a); break;
@@ -236,6 +275,7 @@ public static class Config
                     case "--caso-real": CasoReal = true; break;
                     case "--multiplicador": MultiplicadorGdEtapa3 = Numero(Valor(), a); break;
                     case "--catalogo": Catalogo = LerCatalogo(Valor()); break;
+                    case "--monofasicas": BateriasMonofasicas = true; break;
                     case "--alimentador": Alimentador = Valor(); break;
                     case "--dia":
                         TipoDia = Valor().ToUpperInvariant();
@@ -246,6 +286,10 @@ public static class Config
                         if (Mes is < 1 or > 12) throw new ArgumentException("--mes deve estar entre 1 e 12.");
                         break;
                     case "--gd-bdgd": IncluirGdBdgd = true; break;
+                    case "--gd-pico":
+                        FracaoPicoGd = Numero(Valor(), a);
+                        if (FracaoPicoGd is <= 0 or > 1) throw new ArgumentException("--gd-pico deve estar entre 0 e 1.");
+                        break;
                     case "--sem-ajuste-fases": AjustarFasesBt = false; break;
                     case "--resolver-subtensao-critica": ResolverSubtensaoCritica = true; break;
                     case "--vreg-max":
@@ -299,6 +343,9 @@ public static class Config
             if (ToleranciaPioraPu < 0) throw new ArgumentException("--folga não pode ser negativa.");
             if (MultiplicadorGdEtapa3 < 1) throw new ArgumentException("--multiplicador deve ser >= 1.");
 
+            if (BateriasMonofasicas && !Catalogo.Any(m => m.Monofasica)) Catalogo = [.. Catalogo, .. CatalogoMonofasico];
+            if (!Catalogo.Any(m => !m.Monofasica)) throw new ArgumentException("O catálogo precisa de ao menos um modelo trifásico.");
+
             if (PastaSaida == "")
                 PastaSaida = Path.GetFullPath(Path.Combine("saida",
                     CaminhoBdgd is null ? Path.GetFileNameWithoutExtension(CaminhoDss) : Alimentador ?? "bdgd"));
@@ -316,7 +363,7 @@ public static class Config
         double.TryParse(s.Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double v)
             ? v : throw new ArgumentException($"Valor inválido para {opcao}: {s}");
 
-    // CSV com cabeçalho Id;kW;kWh;Custo (aceita ';' ou ',' como separador se o decimal for ponto)
+    // CSV com cabeçalho Id;kW;kWh;Custo[;kVA[;Fases]] (aceita ';' ou ',' como separador se o decimal for ponto)
     static ModeloBateria[] LerCatalogo(string caminho)
     {
         var linhas = File.ReadAllLines(caminho).Where(l => !string.IsNullOrWhiteSpace(l)).Skip(1);
@@ -325,7 +372,9 @@ public static class Config
             var c = l.Split(l.Contains(';') ? ';' : ',').Select(x => x.Trim()).ToArray();
             if (c.Length < 4) throw new FormatException($"Linha do catálogo com menos de 4 colunas: {l}");
             double kva = c.Length >= 5 && c[4] != "" ? Numero(c[4], "kVA") : 0;
-            return new ModeloBateria(c[0], Numero(c[1], "kW"), Numero(c[2], "kWh"), Numero(c[3], "Custo"), kva);
+            int fases = c.Length >= 6 && c[5] != "" ? (int)Numero(c[5], "Fases") : 3;
+            if (fases is not (1 or 3)) throw new FormatException($"Fases deve ser 1 ou 3: {l}");
+            return new ModeloBateria(c[0], Numero(c[1], "kW"), Numero(c[2], "kWh"), Numero(c[3], "Custo"), kva, fases);
         }).ToArray();
         if (modelos.Length == 0) throw new FormatException($"Catálogo vazio: {caminho}");
         return modelos;

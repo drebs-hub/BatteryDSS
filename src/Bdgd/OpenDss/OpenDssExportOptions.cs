@@ -48,6 +48,17 @@ public sealed class OpenDssExportOptions
     // the cap itself. E.g. cap 1.03 above 1.05: a TEN_REG of 1.1 becomes 1.03, a TEN_REG of 1.04 is kept.
     public double? RegulatorCapAbovePu { get; set; }
 
+    // Existing GD (UGBT/UGMT). Defaults as bdgd2opendss: kW = POT_INST at the noon peak of the solar curve, pf 0.92.
+    // GdPeakFraction: share of POT_INST delivered at the peak (a PV system peaks well below its rating: the ANEEL energy of
+    // Copel's UGBT, spread by the PVGIS curve, peaks at about 0.57 of POT_INST). GdPowerFactor: pf of the generators.
+    public double? GdPeakFraction { get; set; }
+    public double? GdPowerFactor { get; set; }
+
+    // Unit of UGMT POT_INST: false = kW (as declared by ANEEL), true = W, null = detected from the layer: annual energy
+    // over POT_INST below 50 means W (in kW it would be a capacity factor under 0.6 %; Copel's median is 6.75, i.e. 77 %
+    // with POT_INST in W, typical of small hydro and biogas).
+    public bool? MtGdPowerInWatts { get; set; } = false;
+
     // Writes buscoords.csv (gerCoord).
     public bool WriteBusCoords { get; set; } = true;
 }

@@ -323,7 +323,7 @@ public sealed partial class OpenDssExporter
     private static string GdKey(string ceg) => "Generator." + ceg;
 
     private static string GeneratorText(BdgdRow r, bool mt, double kvBase, HashSet<string> isolated, HashSet<string> inactive,
-        Dictionary<string, double> lineKv, Dictionary<string, double> phaseKv, BtPhaseRepair? repair)
+        Dictionary<string, double> lineKv, Dictionary<string, double> phaseKv, BtPhaseRepair? repair, double kwPerPotInst, double pf)
     {
         string name = r.S("CEG_GD");
         if (isolated.Contains(name)) return "";
@@ -353,7 +353,7 @@ public sealed partial class OpenDssExporter
             if (conn == "Wye") nodes = GroundedMtNeutral(nodes);
         }
         return $"New \"generator.{name}\" phases={phases} bus1={r.S("PAC")}.{nodes} basefreq=60 conn={conn} " +
-               $"kv={N(kv)} pf=0.92 kw={N(r.D0("POT_INST"))} daily={daily} \n";
+               $"kv={N(kv)} pf={N(pf)} kw={N(r.D0("POT_INST") * kwPerPotInst)} daily={daily} \n";
     }
 
     // buscoords.csv (BusCoords.get_buscoords): ends of the MT and BT segments and consumer points, in the BDGD CRS.

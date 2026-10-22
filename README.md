@@ -63,17 +63,34 @@ sobretensão que já existe precisa ser resolvida (no modo normal ela só "não 
 subtensão crítica segue a regra acima. Sem sobretensão, as baterias carregam nas horas de menor
 demanda (madrugada) e descarregam nas de subtensão.
 
+**Baterias monofásicas (`--monofasicas`):** na Copel, a subtensão mais comum é a de um consumidor
+monofásico grande no fim de um ramal de BT. Uma bateria trifásica a montante só a corrige elevando a
+tensão de uma região inteira (ex.: R$ 11,6 mi para uma barra no 861080007). Com a opção, as barras de BT
+com 1 ou 2 fases também recebem baterias monofásicas (fase-neutro, na fase de menor tensão), e o mesmo
+caso sai com uma bateria de 10 kW (R$ 65 mil). O catálogo pode trazer os modelos monofásicos na coluna
+`Fases` (= 1); sem eles, entram modelos ilustrativos de 5, 10 e 15 kW.
+
 Cuidados que apareceram nos testes com a Copel:
 
+- **Tensão da subestação (`--vfonte`):** a BDGD da Copel cadastra a tensão de operação (TEN_OPE) em
+  1,00 pu, e o barramento da subestação costuma operar mais alto. Em 12 alimentadores com subtensão, o
+  caso real com a fonte em 1,00 pu não foi resolvido em nenhum; com `--vfonte 1.03` (o valor que o
+  programa BDGD usa), nove foram. Escolha esse valor de propósito em qualquer estudo.
 - **Subtensão o dia todo** (ex.: das 8h às 22h) pede muita energia: a bateria pode melhorar a tensão
-  sem conseguir resolvê-la. Isso é um limite físico, não do programa.
+  sem conseguir resolvê-la, porque precisa recarregar justamente nas poucas horas sem violação.
+- **Subtensão em centenas de barras** (rede subdimensionada) pede obra (recondutoramento, regulador,
+  trafo), não dezenas de baterias.
 - **Reguladores:** a BDGD não traz a compensação de queda na linha dos reguladores. Com o alvo
   limitado a 1,03 pu (ou mantido em 1,1), a tensão perto deles pode não representar a operação real;
   para estudar o caso real, prefira alimentadores sem reguladores.
-- **GD da BDGD (`--gd-bdgd`):** na Copel há trafos com mais GD cadastrada que a própria potência
-  (ex.: 102 kW num trafo de 45 kVA). Sem modelar o desligamento dos inversores por sobretensão
-  (NBR 16149), o fluxo de potência não tem solução nesses alimentadores e o programa avisa que não
-  convergiu.
+- **GD da BDGD (`--gd-bdgd`):** a GD existente entra com **57 % do POT_INST no pico solar** e fp 1
+  (`--gd-pico`; o bdgd2opendss usa a potência de placa e fp 0,92, o que dobra a geração ao meio-dia e,
+  na Copel, impedia a convergência). O POT_INST da GD de MT (UGMT) da Copel está em **W**: a conversão
+  detecta isso pela energia anual da camada e divide por 1000. É a sobretensão diurna dessa GD que as
+  baterias resolvem melhor (carregam ao meio-dia): três alimentadores da Copel com sobretensão saíram
+  por R$ 130 a 350 mil. Ainda há trafos com mais GD cadastrada que a própria potência (ex.: 102 kW num
+  trafo de 45 kVA); sem o desligamento dos inversores por sobretensão (NBR 16149), esses podem não
+  convergir.
 
 ## Resultados
 
