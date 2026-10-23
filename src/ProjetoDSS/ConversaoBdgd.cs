@@ -58,7 +58,7 @@ public static class ConversaoBdgd
     }
 
     // O .zip dos Dados Abertos da ANEEL é lido direto, sem extrair: o GDAL abre "/vsizip/<zip>/<pasta .gdb>"
-    static string CaminhoGdal(string caminho)
+    public static string CaminhoGdal(string caminho)
     {
         if (Directory.Exists(caminho)) return caminho;
         using var zip = ZipFile.OpenRead(caminho);

@@ -28,6 +28,21 @@ public record ResultadoDia(double Fator, double KwGd, double VMax, string NoVMax
     public double PSubMinKw => Horas.Min(h => h.PSubKw);
 }
 
+// Teste com nuvens (passos de 1 minuto, veja Nuvens). Minuto: 1 a 1440, o fim do passo (o minuto 708 é 11:48).
+// MinutosSobre/MinutosSub: minutos do dia com algum nó fora dos limites. MaiorVariacaoPct: maior variação da
+// tensão de um nó entre dois minutos seguidos (% da nominal), no nó NoMaiorVariacao; MinutosVariacaoRapida:
+// minutos com alguma variação acima de 3 % (MT) ou 5 % (BT), os limites de variação rápida de tensão da IEEE
+// 1547-2018. OperacoesTap: mudanças de tap dos Reguladores (RegControl) no dia.
+public record MinutoNuvem(int Minuto, double FatorNuvem, double VMax, double VMin, double PSubKw, double PGdKw, double PBatKw,
+                          int OperacoesTap);
+
+public record ResultadoNuvem(string Nome, double VMax, int MinutoVMax, double VMin, int MinutoVMin, int MinutosSobre, int MinutosSub,
+                             double MaiorVariacaoPct, int MinutoMaiorVariacao, string NoMaiorVariacao, int MinutosVariacaoRapida,
+                             int Reguladores, int OperacoesTap, List<MinutoNuvem> Minutos)
+{
+    public static string Hora(int minuto) => $"{minuto / 60:00}:{minuto % 60:00}";
+}
+
 // Perfil de tensão por distância numa hora fixa: um ponto por nó (barra + fase)
 // e um trecho por fase de cada linha/transformador.
 public record PontoPerfil(string Barra, int Fase, double DistKm, double Pu);

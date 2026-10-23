@@ -14,6 +14,10 @@ public static class Config
     // convertido para .dss (metodologia do ProgGeoPerdas, porte do bdgd2opendss) e o master do dia
     // típico escolhido vira o CaminhoDss.
     public static string? CaminhoBdgd { get; set; }
+    // Rede reparada do projeto BDGD (veja RedeBdgd): o snapshot usado no lugar da conversão própria. Sem --rede, é
+    // procurado na pasta Downloads\data; --rede nenhuma desliga.
+    public static string? RedeBdgd { get; set; }
+    static string? redeInformada;
     public static string? Alimentador { get; set; }
     public static string TipoDia { get; set; } = "DU";       // DU (dia útil), SA (sábado) ou DO (domingo/feriado)
     public static int Mes { get; set; } = 1;
@@ -165,6 +169,12 @@ public static class Config
     // passa a ser resolvida em vez de só "não piorar"; a subtensão crítica segue a regra de sempre.
     public static bool CasoReal { get; set; }
 
+    // TESTE COM NUVENS: ao fim, a solução é simulada em passos de 1 minuto com a geração solar oscilando
+    // (perfil sintético de nuvens, veja Nuvens). Leva de 20 s a uns 15 min conforme o tamanho da rede (--sem-nuvem desliga).
+    public static bool TesteNuvem { get; set; } = true;
+    public static int SementeNuvem { get; set; } = 1;
+    public static string? ArquivoNuvem { get; set; }                // perfil medido no lugar do sintético
+
     // Multiplica a GD do ponto de quebra antes de alocar baterias (1.0 = exatamente no ponto de quebra).
     public static double MultiplicadorGdEtapa3 { get; set; } = 1.0;
 
@@ -195,6 +205,9 @@ public static class Config
                                    limita a ele os cadastrados acima dele; "nenhum" mantém o cadastro
           --sem-ajuste-fases       não corrige as fases da BT inconsistentes no cadastro (modelo igual ao
                                    do bdgd2opendss; alimentadores com esse defeito podem não convergir)
+          --rede <pasta|nenhuma>   rede reparada do projeto BDGD (snapshot network.adjusted.bdgdnet, da mesma
+                                   BDGD): o alimentador vem dela, com a conectividade consertada. Padrão:
+                                   procura em Downloads\data; "nenhuma" usa a conversão própria do cadastro
           --desativar <e1,e2,...>  elementos desligados após compilar (ex.: Line.RBT_123), para contornar
                                    dado ruim que impede a convergência (vale também para um .dss qualquer)
 
@@ -218,6 +231,11 @@ public static class Config
           --multiplicador <x>      GD da etapa 3 = x vezes a GD do ponto de quebra (padrão 1,0)
           --caso-real              não adiciona GD: aloca baterias para as violações que o circuito já tem
                                    (sobre e subtensão do caso base; com --gd-bdgd, inclui a GD da BDGD)
+          --sem-nuvem              não faz o teste final da solução com nuvens (passos de 1 minuto com a
+                                   geração solar oscilando; de 20 s a uns 15 min conforme a rede)
+          --semente-nuvem <n>      semente do perfil sintético de nuvens (padrão 1)
+          --nuvem-arquivo <csv>    perfil medido no lugar do sintético: o índice de céu claro (0 a 1), um
+                                   valor por linha, 1440 (1 por minuto) ou 288 (5 min), 96 (15 min) etc.
 
         Otimizador (1º menor custo, 2º menos baterias):
           --tempo-max <min>        limite de tempo da otimização (padrão 30)
@@ -273,6 +291,13 @@ public static class Config
                     case "--passo": PassoFator = Numero(Valor(), a); break;
                     case "--max-baterias": MaxBaterias = (int)Numero(Valor(), a); break;
                     case "--caso-real": CasoReal = true; break;
+                    case "--rede": redeInformada = Valor(); break;
+                    case "--sem-nuvem": TesteNuvem = false; break;
+                    case "--semente-nuvem": SementeNuvem = (int)Numero(Valor(), a); break;
+                    case "--nuvem-arquivo":
+                        ArquivoNuvem = Path.GetFullPath(Valor());
+                        Nuvens.Ler(ArquivoNuvem);   // erro no arquivo aparece já, não depois da otimização
+                        break;
                     case "--multiplicador": MultiplicadorGdEtapa3 = Numero(Valor(), a); break;
                     case "--catalogo": Catalogo = LerCatalogo(Valor()); break;
                     case "--monofasicas": BateriasMonofasicas = true; break;
@@ -330,13 +355,23 @@ public static class Config
             if (Directory.Exists(caminho) || caminho.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
             {
                 if (!Directory.Exists(caminho) && !File.Exists(caminho)) throw new ArgumentException($"Arquivo não encontrado: {caminho}");
-                CaminhoBdgd = caminho;   // o CaminhoDss sai da conversão (ConversaoBdgd)
+                CaminhoBdgd = caminho;   // o CaminhoDss sai da conversão (ConversaoBdgd ou RedeBdgd)
+                if (redeInformada is null)
+                    RedeBdgd = global::ProjetoDSS.RedeBdgd.Disponivel ? global::ProjetoDSS.RedeBdgd.Achar() : null;
+                else if (!redeInformada.Equals("nenhuma", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!global::ProjetoDSS.RedeBdgd.Disponivel)
+                        throw new ArgumentException("--rede: este ProjetoDSS foi compilado sem o projeto BDGD (clone em ..\\BDGD).");
+                    RedeBdgd = global::ProjetoDSS.RedeBdgd.Achar(Path.GetFullPath(redeInformada))
+                        ?? throw new ArgumentException($"--rede: não há network.adjusted.bdgdnet em {redeInformada}.");
+                }
             }
             else
             {
                 CaminhoDss = caminho;
                 if (!File.Exists(CaminhoDss)) throw new ArgumentException($"Arquivo não encontrado: {CaminhoDss}");
                 if (Alimentador is not null) throw new ArgumentException("--alimentador só vale para uma BDGD (.gdb ou .zip).");
+                if (redeInformada is not null) throw new ArgumentException("--rede só vale para uma BDGD (.gdb ou .zip).");
             }
             if (LimiteInferiorPu >= LimiteSuperiorPu) throw new ArgumentException("--vmin deve ser menor que --vmax.");
             if (PassoFator <= 0) throw new ArgumentException("--passo deve ser positivo.");

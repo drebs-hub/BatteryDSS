@@ -17,4 +17,15 @@
     <ProjectReference Include="..\Bdgd\Bdgd.csproj" />
   </ItemGroup>
 
+  <!-- Rede reparada do projeto BDGD (github.com/ortolanu/BDGD, veja RedeBdgd.cs): com o clone dele ao lado deste
+       repositório (ou em BdgdRepo), os alimentadores podem vir do snapshot dele. Sem o clone, compila sem essa entrada. -->
+  <PropertyGroup>
+    <BdgdRepo Condition="'$(BdgdRepo)' == ''">$(MSBuildThisFileDirectory)..\..\..\BDGD\</BdgdRepo>
+    <RedeBdgd Condition="Exists('$(BdgdRepo)Bdgd.Core\Bdgd.Core.csproj')">true</RedeBdgd>
+    <DefineConstants Condition="'$(RedeBdgd)' == 'true'">$(DefineConstants);REDE_BDGD</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(RedeBdgd)' == 'true'">
+    <ProjectReference Include="$(BdgdRepo)Bdgd.Core\Bdgd.Core.csproj" />
+  </ItemGroup>
+
 </Project>

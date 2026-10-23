@@ -191,6 +191,47 @@ public static class Relatorios
         SalvarCsv("varredura_gd.csv", csv);
     }
 
+    // Teste com nuvens: indicadores lado a lado (teste_nuvem.csv) e a série minuto a minuto (teste_nuvem_minutos.csv)
+    public static void CompararNuvens(IReadOnlyList<ResultadoNuvem> casos)
+    {
+        static string Hora(int minuto) => ResultadoNuvem.Hora(minuto);
+        var linhas = new (string nome, Func<ResultadoNuvem, string> valor)[]
+        {
+            ("Minutos com sobretensão",       r => r.MinutosSobre.ToString()),
+            ("Minutos com subtensão",         r => r.MinutosSub.ToString()),
+            ("Vmax (pu)",                     r => $"{r.VMax.ToString("F4", br)} às {Hora(r.MinutoVMax)}"),
+            ("Vmin (pu)",                     r => $"{r.VMin.ToString("F4", br)} às {Hora(r.MinutoVMin)}"),
+            ("Maior variação em 1 min (%)",   r => $"{r.MaiorVariacaoPct.ToString("F2", br)} às {Hora(r.MinutoMaiorVariacao)}"),
+            ("  no nó",                       r => r.NoMaiorVariacao),
+            ("Minutos com variação rápida",   r => r.MinutosVariacaoRapida.ToString()),
+            ("Operações de tap",              r => r.Reguladores == 0 ? "sem reguladores" : r.OperacoesTap.ToString()),
+        };
+        var larguras = casos.Select(c => 2 + Math.Max(c.Nome.Length, linhas.Max(l => l.valor(c).Length))).ToArray();
+        Console.WriteLine($"{"Indicador",-30}" + string.Concat(casos.Select((c, i) => c.Nome.PadLeft(larguras[i]))));
+        foreach (var (nome, valor) in linhas)
+            Console.WriteLine($"{nome,-30}" + string.Concat(casos.Select((c, i) => valor(c).PadLeft(larguras[i]))));
+        Console.WriteLine("(variação rápida: algum nó variou mais de 3 % na MT ou 5 % na BT de um minuto para o outro, IEEE 1547-2018)");
+        // Barras que já violavam sem GD têm o limite do caso base (só não podem piorar), então a Vmax pode passar
+        // de 1,05 pu sem contar como sobretensão
+        if (casos.Any(c => c.MinutosSobre == 0 && c.VMax > Config.LimiteSuperiorPu))
+            Console.WriteLine($"(Vmax acima de {Config.LimiteSuperiorPu.ToString("F2", br)} pu sem minutos de sobretensão: é numa barra que já " +
+                              "violava sem GD, que pelo critério só não pode piorar)");
+
+        var csv = new StringBuilder("Indicador;" + string.Join(";", casos.Select(c => c.Nome)) + "\n");
+        foreach (var (nome, valor) in linhas)
+            csv.AppendLine(nome.Trim() + ";" + string.Join(";", casos.Select(valor)));
+        SalvarCsv("teste_nuvem.csv", csv);
+
+        var serie = new StringBuilder("Minuto;Hora;Fator de nuvem;" + string.Join(";", casos.Select(c =>
+            $"Vmax {c.Nome} (pu);Vmin {c.Nome} (pu);P subestação {c.Nome} (kW);P GD {c.Nome} (kW);P baterias {c.Nome} (kW);Taps acumulados {c.Nome}")) + "\n");
+        for (int m = 0; m < Nuvens.Minutos; m++)
+            serie.AppendLine(string.Join(";", m + 1, Hora(m + 1), casos[^1].Minutos[m].FatorNuvem.ToString("F3", br),
+                string.Join(";", casos.Select(c => c.Minutos[m]).Select(x => string.Join(";",
+                    x.VMax.ToString("F4", br), x.VMin.ToString("F4", br), x.PSubKw.ToString("F1", br),
+                    x.PGdKw.ToString("F1", br), x.PBatKw.ToString("F1", br), x.OperacoesTap)))));
+        SalvarCsv("teste_nuvem_minutos.csv", serie);
+    }
+
     // Mesmos dados do gráfico de perfil, em tabela
     public static void ExportarPerfil(string arquivo, params Perfil[] perfis)
     {

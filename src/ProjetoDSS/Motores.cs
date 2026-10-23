@@ -54,6 +54,17 @@ public sealed class Motores
         return [.. dias.Select((r, i) => new Saida(r, erros[i]))];
     }
 
+    // Os dias em passos de 1 minuto do teste com nuvens, distribuídos como em Simular. Um caso que não converge
+    // sai como null, com o erro.
+    public (ResultadoNuvem? Resultado, Exception? Erro)[] SimularNuvens(double fator,
+        IReadOnlyList<(string Nome, IReadOnlyList<Bateria>? Baterias, double[] Nuvem)> casos)
+    {
+        var (resultados, erros) = Distribuir(casos.Count,
+            (sim, i) => sim.SimularMinutos(casos[i].Nome, fator, casos[i].Baterias, casos[i].Nuvem),
+            i => TemInvControl(casos[i].Baterias));
+        return [.. resultados.Select((r, i) => (r, erros[i]))];
+    }
+
     // Executa as tarefas 0..n-1 nos motores (cada motor pega a próxima da fila quando termina a sua).
     // As tarefas marcadas em soNoPrincipal só rodam no motor principal. Devolve o resultado de cada
     // tarefa ou a exceção que ela lançou.

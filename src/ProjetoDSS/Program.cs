@@ -7,7 +7,8 @@ if (Config.CaminhoBdgd is not null)
 {
     try
     {
-        if (!ConversaoBdgd.Executar()) return 1;
+        bool pronto = Config.RedeBdgd is null ? ConversaoBdgd.Executar() : RedeBdgd.Executar(ConversaoBdgd.CaminhoGdal(Config.CaminhoBdgd));
+        if (!pronto) return 1;
     }
     catch (Exception e) when (e is InvalidOperationException or ArgumentException or IOException or ApplicationException)
     {
@@ -256,9 +257,72 @@ int AlocarBaterias(ResultadoDia casoBase, ResultadoDia cenario, double fatorEtap
             perfis, final.Baterias);
     }
 
+    if (Config.TesteNuvem) TestarNuvens(final, fatorEtapa3);
+
     Console.WriteLine($"\nSaídas exportadas em {Config.PastaSaida}");
     Console.WriteLine("Gráficos: " + (casoReal ? "" : "perfil_tensao.html, ") + "perfil_baterias_dia.html, perfil_baterias_noite.html");
     return 0;
+}
+
+// A otimização usa passos de 1 h e uma curva solar suave, que não mostram as passagens de nuvem. Aqui a
+// solução é simulada em passos de 1 minuto com a geração solar oscilando (Nuvens): sem nuvem (a referência
+// na mesma resolução), com nuvem sem as baterias e com nuvem com as baterias.
+void TestarNuvens(OtimizadorBaterias.Solucao final, double fator)
+{
+    Console.WriteLine("\n===== TESTE DA SOLUÇÃO COM NUVENS (passos de 1 minuto) =====");
+    if (sim.ContarFontesSolares(fator) == 0)
+    {
+        Console.WriteLine("O circuito não tem geração solar: o teste com nuvens não se aplica" +
+                          (Config.CasoReal ? " (no caso real, a GD da BDGD entra com --gd-bdgd)." : "."));
+        return;
+    }
+    var relogio = System.Diagnostics.Stopwatch.StartNew();
+    var nuvem = Config.ArquivoNuvem is string arquivo ? Nuvens.Ler(arquivo) : Nuvens.Perfil(Config.SementeNuvem);
+    Console.WriteLine(Nuvens.Descrever(nuvem) +
+                      (Config.ArquivoNuvem is null ? $" (sintético, --semente-nuvem {Config.SementeNuvem})" : $" ({Config.ArquivoNuvem})"));
+
+    // Sem baterias na solução, as simulações "com bat." repetiriam as "sem bat."
+    bool comBaterias = final.Baterias.Count > 0;
+    (string, IReadOnlyList<Bateria>?, double[])[] pedidos = comBaterias
+        ? [("Sem nuvem, com bat.", final.Baterias, Nuvens.CeuClaro()), ("Com nuvem, sem bat.", null, nuvem), ("Com nuvem, com bat.", final.Baterias, nuvem)]
+        : [("Sem nuvem", null, Nuvens.CeuClaro()), ("Com nuvem", null, nuvem)];
+    var saidas = motores.SimularNuvens(fator, pedidos);
+    foreach (var (_, erro) in saidas.Where(s => s.Erro is not null))
+        Console.WriteLine(erro!.Message);
+    if (saidas.Any(s => s.Resultado is null))
+    {
+        Console.WriteLine("O teste com nuvens não terminou (acima, a simulação que falhou).");
+        return;
+    }
+    var casos = saidas.Select(s => s.Resultado!).ToList();
+    Relatorios.CompararNuvens(casos);
+
+    var (referencia, comNuvem) = (casos[0], casos[^1]);
+    string quem = !comBaterias ? "o circuito" : final.Viavel ? "a solução" : "a melhor tentativa de baterias (que não resolve o caso)";
+    int violacoes = comNuvem.MinutosSobre + comNuvem.MinutosSub, violacoesRef = referencia.MinutosSobre + referencia.MinutosSub;
+    Console.WriteLine(violacoes == 0
+        ? $"Resultado: {quem} CONTINUA sem violações de tensão com as nuvens."
+        : violacoes <= violacoesRef
+            ? $"Resultado: com {quem}, as nuvens não aumentam as violações: {violacoes} minuto(s) com violação com nuvem, " +
+              $"{violacoesRef} sem." + (final.Viavel && violacoesRef > 0
+                  ? " As de sem nuvem aparecem só na resolução de 1 minuto: na de 1 h, a solução não tem violação." : "")
+            : $"Resultado: com as nuvens, {quem} tem {comNuvem.MinutosSobre} minuto(s) com sobretensão e {comNuvem.MinutosSub} com " +
+              $"subtensão ({violacoesRef} sem nuvem)." + (comBaterias ? " As baterias seguem o despacho horário e não compensam as nuvens." : ""));
+
+    if (comNuvem.Reguladores == 0)
+        Console.WriteLine("Reguladores: o circuito não tem.");
+    else
+        Console.WriteLine($"Reguladores: {comNuvem.OperacoesTap} operações de tap com nuvem e {referencia.OperacoesTap} sem" +
+                          (referencia.OperacoesTap > 0 ? $" ({(double)comNuvem.OperacoesTap / referencia.OperacoesTap:F1} vezes)" : "") +
+                          (comBaterias ? $"; com nuvem e sem as baterias, {casos[1].OperacoesTap}." : "."));
+
+    // A potência das baterias muda de uma vez (na virada da hora do despacho, ou quando chegam à reserva ou enchem):
+    // se a maior variação aparece no mesmo minuto sem nuvem e é maior que sem as baterias, ela vem delas
+    if (comBaterias && comNuvem.MinutoMaiorVariacao == referencia.MinutoMaiorVariacao && comNuvem.MaiorVariacaoPct > casos[1].MaiorVariacaoPct)
+        Console.WriteLine($"A maior variação ({comNuvem.MaiorVariacaoPct:F1} % em {comNuvem.NoMaiorVariacao} às " +
+                          $"{ResultadoNuvem.Hora(comNuvem.MinutoMaiorVariacao)}) acontece também sem nuvem: vem das baterias, que mudam " +
+                          "de potência de uma vez (virada da hora do despacho, reserva atingida ou carga completa), não das nuvens.");
+    Console.WriteLine($"Teste com nuvens em {relogio.Elapsed.TotalSeconds:F0} s; minuto a minuto em teste_nuvem_minutos.csv");
 }
 
 // Fecha uma lista de barras no console que foi cortada em Config.MaxListadas
