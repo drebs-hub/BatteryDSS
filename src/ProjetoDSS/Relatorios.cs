@@ -29,14 +29,14 @@ public static class Relatorios
     {
         Console.WriteLine($"\n===== {titulo} =====");
         Console.WriteLine($"Fator GD: {r.Fator:F4} | GD total: {r.KwGd:F1} kW");
-        Console.WriteLine($"Vmax: {r.VMax:F4} pu em {r.NoVMax} às {r.HoraVMax}h" +
+        Console.WriteLine($"Vmax: {r.VMax:F4} pu em {r.NoVMax} às {Config.Relogio(r.PassoVMax)}" +
                           (r.Violou ? "  <-- ACIMA DO LIMITE" : ""));
-        Console.WriteLine($"Vmin: {r.VMin:F4} pu em {r.NoVMin} às {r.HoraVMin}h" +
+        Console.WriteLine($"Vmin: {r.VMin:F4} pu em {r.NoVMin} às {Config.Relogio(r.PassoVMin)}" +
                           (r.TemSubtensao ? "  <-- ABAIXO DO LIMITE" : ""));
     }
 
     public static void ImprimirIteracao(ResultadoDia r) =>
-        Console.WriteLine($"fator={r.Fator,7:F4} | GD={r.KwGd,8:F1} kW | Vmax={r.VMax:F4} pu ({r.NoVMax}, {r.HoraVMax}h)");
+        Console.WriteLine($"fator={r.Fator,7:F4} | GD={r.KwGd,8:F1} kW | Vmax={r.VMax:F4} pu ({r.NoVMax}, {Config.Relogio(r.PassoVMax)})");
 
     // Indicadores do sistema inteiro, lado a lado (um cenário por coluna)
     public static void CompararResumo(string titulo, string arquivo, params (string nome, ResultadoDia r)[] casos)
@@ -48,9 +48,9 @@ public static class Relatorios
             ("Fator de penetração",          r => r.Fator.ToString("F4", br)),
             ("GD instalada (kWp)",           r => r.KwGd.ToString("F1", br)),
             ("Vmax (pu)",                    r => r.VMax.ToString("F4", br)),
-            ("  local / hora",               r => $"{r.NoVMax} {r.HoraVMax}h"),
+            ("  local / hora",               r => $"{r.NoVMax} {Config.Relogio(r.PassoVMax)}"),
             ("Vmin (pu)",                    r => r.VMin.ToString("F4", br)),
-            ("  local / hora",               r => $"{r.NoVMin} {r.HoraVMin}h"),
+            ("  local / hora",               r => $"{r.NoVMin} {Config.Relogio(r.PassoVMin)}"),
             ("Energia da subestação (kWh)",  r => r.EnergiaSubKwh.ToString("F1", br)),
             ("Energia gerada pela GD (kWh)", r => r.EnergiaGdKwh.ToString("F1", br)),
             ("Perdas no dia (kWh)",          r => r.PerdasKwh.ToString("F1", br)),
@@ -92,7 +92,7 @@ public static class Relatorios
         var (nd, rd) = depois;
         Console.WriteLine($"\n===== {titulo} =====");
         Console.WriteLine($"Colunas: [A] = {na} | [D] = {nd}   (P bat.: + descarrega, - carrega)");
-        Console.WriteLine($"{"Hora",4} | {"Vmax A",7} {"Vmax D",7} | {"Vmin A",7} {"Vmin D",7} | " +
+        Console.WriteLine($"{"Hora",5} | {"Vmax A",7} {"Vmax D",7} | {"Vmin A",7} {"Vmin D",7} | " +
                           $"{"Psub A",8} {"Psub D",8} | {"P GD",7} {"P bat.",8} | {"Perdas A",8} {"Perdas D",8}");
 
         var csv = new StringBuilder($"Hora;Vmax {na} (pu);Vmax {nd} (pu);Vmin {na} (pu);Vmin {nd} (pu);" +
@@ -103,10 +103,10 @@ public static class Relatorios
             var a = ra.Horas[i];
             var d = rd.Horas[i];
             string alerta = (d.ExcessoSup > 0 ? "  <-- sobretensão" : "") + (d.ExcessoInf > 0 ? "  <-- subtensão" : "");
-            Console.WriteLine($"{a.Hora,4} | {a.VMax,7:F4} {d.VMax,7:F4} | {a.VMin,7:F4} {d.VMin,7:F4} | " +
+            Console.WriteLine($"{Config.Relogio(a.Passo),5} | {a.VMax,7:F4} {d.VMax,7:F4} | {a.VMin,7:F4} {d.VMin,7:F4} | " +
                               $"{a.PSubKw,8:F1} {d.PSubKw,8:F1} | {d.PGdKw,7:F1} {d.PBatKw,8:F1} | " +
                               $"{a.PerdasKw,8:F1} {d.PerdasKw,8:F1}{alerta}");
-            csv.AppendLine(string.Join(";", a.Hora,
+            csv.AppendLine(string.Join(";", Config.Relogio(a.Passo),
                 a.VMax.ToString("F4", br), d.VMax.ToString("F4", br),
                 a.VMin.ToString("F4", br), d.VMin.ToString("F4", br),
                 a.PSubKw.ToString("F2", br), d.PSubKw.ToString("F2", br), d.PGdKw.ToString("F2", br), d.PBatKw.ToString("F2", br),
@@ -136,8 +136,8 @@ public static class Relatorios
             double kw = s.Baterias.Sum(b => b.Modelo.KW), kwh = s.Baterias.Sum(b => b.Modelo.KWh);
             Console.WriteLine($"{"TOTAL".PadRight(largura)} {s.Baterias.Count + " bateria(s)",-10} {kw,7:F0} {kwh,7:F0} " +
                               $"{s.Custo.ToString("N0", br),14}");
-            Console.WriteLine($"Vmax: {s.Resultado.VMax:F4} pu ({s.Resultado.NoVMax}, {s.Resultado.HoraVMax}h) | " +
-                              $"Vmin: {s.Resultado.VMin:F4} pu ({s.Resultado.NoVMin}, {s.Resultado.HoraVMin}h)");
+            Console.WriteLine($"Vmax: {s.Resultado.VMax:F4} pu ({s.Resultado.NoVMax}, {Config.Relogio(s.Resultado.PassoVMax)}) | " +
+                              $"Vmin: {s.Resultado.VMin:F4} pu ({s.Resultado.NoVMin}, {Config.Relogio(s.Resultado.PassoVMin)})");
         }
         SalvarCsv("baterias.csv", csv);
     }
@@ -186,50 +186,75 @@ public static class Relatorios
         var csv = new StringBuilder("Fator;GD (kWp);Vmax (pu);Nó Vmax;Hora Vmax;Vmin (pu);Perdas (kWh);Menor P subestação (kW)\n");
         foreach (var r in resultados.OrderBy(r => r.Fator))
             csv.AppendLine(string.Join(";", r.Fator.ToString("F4", br), r.KwGd.ToString("F1", br),
-                r.VMax.ToString("F4", br), r.NoVMax, r.HoraVMax, r.VMin.ToString("F4", br),
+                r.VMax.ToString("F4", br), r.NoVMax, Config.Relogio(r.PassoVMax), r.VMin.ToString("F4", br),
                 r.PerdasKwh.ToString("F2", br), r.PSubMinKw.ToString("F1", br)));
         SalvarCsv("varredura_gd.csv", csv);
     }
 
-    // Teste com nuvens: indicadores lado a lado (teste_nuvem.csv) e a série minuto a minuto (teste_nuvem_minutos.csv)
-    public static void CompararNuvens(IReadOnlyList<ResultadoNuvem> casos)
+    // Teste em outros dias: um dia por linha, sem | com as baterias (console); os indicadores de cada simulação lado a
+    // lado (teste_dias.csv) e a série minuto a minuto (teste_dias_minutos.csv). com = null: a solução não tem baterias.
+    public static void CompararDias(IReadOnlyList<DiaTeste> dias, IReadOnlyList<ResultadoNuvem> sem, IReadOnlyList<ResultadoNuvem>? com)
     {
         static string Hora(int minuto) => ResultadoNuvem.Hora(minuto);
+        var colunas = new (string nome, Func<ResultadoNuvem, string> valor)[]
+        {
+            ("10 min fora",   r => $"{r.Intervalos10Fora}"),
+            ("Pior nó %",     r => r.PiorNo10Pct.ToString("F1", br)),
+            ("Min. sobre",    r => $"{r.MinutosSobre}"),
+            ("Min. sub",      r => $"{r.MinutosSub}"),
+            ("Vmax",          r => r.VMax.ToString("F3", br)),
+            ("Vmin",          r => r.VMin.ToString("F3", br)),
+            ("Var. rápida",   r => $"{r.MinutosVariacaoRapida}"),
+            ("Taps",          r => r.Reguladores == 0 ? "-" : $"{r.OperacoesTap}"),
+        };
+        string Celula(int i, Func<ResultadoNuvem, string> valor) =>
+            com is null ? valor(sem[i]) : $"{valor(sem[i])} | {valor(com[i])}";
+        int largDia = 2 + dias.Max(d => d.Nome.Length);
+        var larg = colunas.Select(c => 2 + Math.Max(c.nome.Length, dias.Select((_, i) => Celula(i, c.valor).Length).Max())).ToArray();
+        Console.WriteLine((com is null ? "" : "(em cada coluna: sem baterias | com baterias)\n") +
+                          "Dia".PadRight(largDia) + string.Concat(colunas.Select((c, k) => c.nome.PadLeft(larg[k]))) +
+                          (com is null ? "" : "  Com as baterias"));
+        for (int i = 0; i < dias.Count; i++)
+        {
+            string veredito = com is null ? "" : com[i].Intervalos10Fora == 0 ? (sem[i].Intervalos10Fora == 0 ? "ok" : "resolvido")
+                : com[i].Intervalos10Fora < sem[i].Intervalos10Fora ? "melhora, não resolve"
+                : com[i].Intervalos10Fora == sem[i].Intervalos10Fora ? "não muda" : "PIORA";
+            Console.WriteLine(dias[i].Nome.PadRight(largDia) + string.Concat(colunas.Select((c, k) => Celula(i, c.valor).PadLeft(larg[k]))) +
+                              (com is null ? "" : $"  {veredito}"));
+        }
+        Console.WriteLine("(10 min fora: dos 144 intervalos de 10 min do dia, os com algum nó de média fora dos limites, como o PRODIST lê a " +
+                          "tensão; pior nó %: a % do dia fora no nó mais atingido, a conta do DRP/DRC, cujo limite é 3 % (DRP); " +
+                          "var. rápida: minutos em que algum nó variou mais de 3 % na MT ou 5 % na BT, IEEE 1547-2018)");
+
+        var casos = com is null ? sem.ToList() : sem.Zip(com, (a, b) => new[] { a, b }).SelectMany(x => x).ToList();
         var linhas = new (string nome, Func<ResultadoNuvem, string> valor)[]
         {
-            ("Minutos com sobretensão",       r => r.MinutosSobre.ToString()),
-            ("Minutos com subtensão",         r => r.MinutosSub.ToString()),
-            ("Vmax (pu)",                     r => $"{r.VMax.ToString("F4", br)} às {Hora(r.MinutoVMax)}"),
-            ("Vmin (pu)",                     r => $"{r.VMin.ToString("F4", br)} às {Hora(r.MinutoVMin)}"),
-            ("Maior variação em 1 min (%)",   r => $"{r.MaiorVariacaoPct.ToString("F2", br)} às {Hora(r.MinutoMaiorVariacao)}"),
-            ("  no nó",                       r => r.NoMaiorVariacao),
-            ("Minutos com variação rápida",   r => r.MinutosVariacaoRapida.ToString()),
-            ("Operações de tap",              r => r.Reguladores == 0 ? "sem reguladores" : r.OperacoesTap.ToString()),
+            ("Intervalos de 10 min fora dos limites", r => $"{r.Intervalos10Fora}"),
+            ("Pior nó: % dos intervalos fora",        r => r.PiorNo10Pct.ToString("F1", br)),
+            ("  no nó",                               r => r.NoPior10),
+            ("Minutos com sobretensão",               r => $"{r.MinutosSobre}"),
+            ("Minutos com subtensão",                 r => $"{r.MinutosSub}"),
+            ("Vmax (pu)",                             r => $"{r.VMax.ToString("F4", br)} às {Hora(r.MinutoVMax)}"),
+            ("Vmin (pu)",                             r => $"{r.VMin.ToString("F4", br)} às {Hora(r.MinutoVMin)}"),
+            ("Maior variação em 1 min (%)",           r => $"{r.MaiorVariacaoPct.ToString("F2", br)} às {Hora(r.MinutoMaiorVariacao)}"),
+            ("  no nó",                               r => r.NoMaiorVariacao),
+            ("Minutos com variação rápida",           r => $"{r.MinutosVariacaoRapida}"),
+            ("Operações de tap",                      r => r.Reguladores == 0 ? "sem reguladores" : $"{r.OperacoesTap}"),
         };
-        var larguras = casos.Select(c => 2 + Math.Max(c.Nome.Length, linhas.Max(l => l.valor(c).Length))).ToArray();
-        Console.WriteLine($"{"Indicador",-30}" + string.Concat(casos.Select((c, i) => c.Nome.PadLeft(larguras[i]))));
-        foreach (var (nome, valor) in linhas)
-            Console.WriteLine($"{nome,-30}" + string.Concat(casos.Select((c, i) => valor(c).PadLeft(larguras[i]))));
-        Console.WriteLine("(variação rápida: algum nó variou mais de 3 % na MT ou 5 % na BT de um minuto para o outro, IEEE 1547-2018)");
-        // Barras que já violavam sem GD têm o limite do caso base (só não podem piorar), então a Vmax pode passar
-        // de 1,05 pu sem contar como sobretensão
-        if (casos.Any(c => c.MinutosSobre == 0 && c.VMax > Config.LimiteSuperiorPu))
-            Console.WriteLine($"(Vmax acima de {Config.LimiteSuperiorPu.ToString("F2", br)} pu sem minutos de sobretensão: é numa barra que já " +
-                              "violava sem GD, que pelo critério só não pode piorar)");
-
         var csv = new StringBuilder("Indicador;" + string.Join(";", casos.Select(c => c.Nome)) + "\n");
         foreach (var (nome, valor) in linhas)
             csv.AppendLine(nome.Trim() + ";" + string.Join(";", casos.Select(valor)));
-        SalvarCsv("teste_nuvem.csv", csv);
+        SalvarCsv("teste_dias.csv", csv);
 
-        var serie = new StringBuilder("Minuto;Hora;Fator de nuvem;" + string.Join(";", casos.Select(c =>
-            $"Vmax {c.Nome} (pu);Vmin {c.Nome} (pu);P subestação {c.Nome} (kW);P GD {c.Nome} (kW);P baterias {c.Nome} (kW);Taps acumulados {c.Nome}")) + "\n");
+        var serie = new StringBuilder("Minuto;Hora;" + string.Join(";", casos.Select(c =>
+            $"Fator de nuvem {c.Nome};Vmax {c.Nome} (pu);Vmin {c.Nome} (pu);P subestação {c.Nome} (kW);P GD {c.Nome} (kW);" +
+            $"P baterias {c.Nome} (kW);Taps acumulados {c.Nome}")) + "\n");
         for (int m = 0; m < Nuvens.Minutos; m++)
-            serie.AppendLine(string.Join(";", m + 1, Hora(m + 1), casos[^1].Minutos[m].FatorNuvem.ToString("F3", br),
+            serie.AppendLine(string.Join(";", m + 1, Hora(m + 1),
                 string.Join(";", casos.Select(c => c.Minutos[m]).Select(x => string.Join(";",
-                    x.VMax.ToString("F4", br), x.VMin.ToString("F4", br), x.PSubKw.ToString("F1", br),
+                    x.FatorNuvem.ToString("F3", br), x.VMax.ToString("F4", br), x.VMin.ToString("F4", br), x.PSubKw.ToString("F1", br),
                     x.PGdKw.ToString("F1", br), x.PBatKw.ToString("F1", br), x.OperacoesTap)))));
-        SalvarCsv("teste_nuvem_minutos.csv", serie);
+        SalvarCsv("teste_dias_minutos.csv", serie);
     }
 
     // Mesmos dados do gráfico de perfil, em tabela

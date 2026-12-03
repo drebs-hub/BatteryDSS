@@ -59,12 +59,14 @@ public class Simulador
     public Despacho? Despacho { get; set; }
 
     readonly List<string> nomesBaterias = new();
+    readonly List<string> comandosBaterias = new();
 
     // Recompila o circuito do zero, cria um PV por carga com Pmpp = fator x kW da carga e as baterias.
     // Recompilar a cada iteração garante que taps de regulador etc. não "herdem" o estado anterior.
-    public double MontarCircuito(double fator, IReadOnlyList<Bateria>? baterias = null)
+    // master: outro .dss da mesma rede (o de outro dia típico, no teste da solução em outros dias)
+    public double MontarCircuito(double fator, IReadOnlyList<Bateria>? baterias = null, string? master = null)
     {
-        dss.Text.Command = $"Compile \"{Config.CaminhoDss}\"";
+        dss.Text.Command = $"Compile \"{master ?? Config.CaminhoDss}\"";
         // Reguladores em cascata e circuitos grandes (milhares de barras) passam dos limites padrão do OpenDSS
         dss.Text.Command = "Set MaxControlIter=100";
         dss.Text.Command = "Set MaxIterations=100";
@@ -73,6 +75,7 @@ public class Simulador
             dss.Text.Command = $"Disable {elemento}";
         AdicionarMedidor();
         nomesBaterias.Clear();
+        comandosBaterias.Clear();
         if (baterias is { Count: > 0 }) AdicionarBaterias(baterias);
         if (fator <= 0) return 0;
 
@@ -129,6 +132,7 @@ public class Simulador
         if (Despacho is null) throw new InvalidOperationException("Defina Simulador.Despacho antes de simular baterias.");
         var circ = dss.ActiveCircuit;
         var inv = System.Globalization.CultureInfo.InvariantCulture;
+        void Bat(string comando) { comandosBaterias.Add(comando); dss.Text.Command = comando; }
 
         var socInicial = new Dictionary<string, double>();
         foreach (var modelo in baterias.Select(b => b.Modelo).Distinct())
@@ -136,7 +140,7 @@ public class Simulador
             var (mult, soc0) = Despacho.Curva(modelo);
             socInicial[modelo.Id] = soc0;
             string pontos = string.Join(" ", mult.Select(m => m.ToString("F5", inv)));
-            Cmd($"New LoadShape.Despacho_{modelo.Id} npts=24 interval=1 mult=({pontos})");
+            Bat(Inv($"New LoadShape.Despacho_{modelo.Id} npts={Config.Passos} minterval={Config.ResolucaoMin} mult=({pontos})"));
         }
 
         // Curva volt-var: reativo máximo injetado na tensão mínima, absorvido na máxima, zona morta no meio
@@ -144,7 +148,7 @@ public class Simulador
         {
             double vInf = Config.LimiteInferiorPu, vSup = Config.LimiteSuperiorPu;
             string x = Inv($"0.5 {vInf} {vInf + 0.02} {vSup - 0.02} {vSup} 1.5");
-            dss.Text.Command = $"New XYcurve.CurvaVoltVar npts=6 Xarray=[{x}] Yarray=[1 1 0 0 -1 -1]";
+            Bat($"New XYcurve.CurvaVoltVar npts=6 Xarray=[{x}] Yarray=[1 1 0 0 -1 -1]");
         }
 
         var grupos = baterias.GroupBy(b => (b.Barra, Autonomia: Math.Round(b.Modelo.KWh / b.Modelo.KW, 6), b.Modelo.Monofasica))
@@ -167,12 +171,21 @@ public class Simulador
                               Inv($"kvarMax={kva} kvarMaxAbs={kva} WattPriority=yes");
             string energia = Inv($"%reserve={Config.ReservaPct} %stored={socInicial[m.Id]:F3}") + " " +
                              Inv($"%EffCharge={Config.EficienciaPct} %EffDischarge={Config.EficienciaPct} %IdlingkW=0");
-            dss.Text.Command = $"New Storage.{nome} {ligacao} {potencia} {energia} dispmode=follow daily=Despacho_{m.Id}";
+            Bat($"New Storage.{nome} {ligacao} {potencia} {energia} dispmode=follow daily=Despacho_{m.Id}");
             if (Config.VoltVar)
-                dss.Text.Command = $"New InvControl.VV_{nome} DERList=[Storage.{nome}] mode=VOLTVAR voltage_curvex_ref=rated " +
-                                   "vvc_curve1=CurvaVoltVar RefReactivePower=VARMAX deltaQ_factor=0.3";
+                Bat($"New InvControl.VV_{nome} DERList=[Storage.{nome}] mode=VOLTVAR voltage_curvex_ref=rated " +
+                    "vvc_curve1=CurvaVoltVar RefReactivePower=VARMAX deltaQ_factor=0.3");
             nomesBaterias.Add(nome);
         }
+    }
+
+    // Grava num .dss os comandos que criam as baterias (curvas de despacho, Storage e volt-var), para outra
+    // ferramenta com a mesma rede (ex.: a auditoria do projeto BDGD, --storage) dar redirect depois do circuito.
+    // A GD adicionada pelo fator não entra: o arquivo só tem as baterias.
+    public void ExportarBaterias(string arquivo, IReadOnlyList<Bateria> baterias)
+    {
+        MontarCircuito(0, baterias);
+        File.WriteAllLines(arquivo, [$"! Baterias ({baterias.Count}) e despacho em passos de {Config.ResolucaoMin} min", .. comandosBaterias]);
     }
 
     // Barras onde dá para instalar um BESS trifásico: têm as 3 fases e não são a referência da fonte.
@@ -314,12 +327,12 @@ public class Simulador
         }
     }
 
-    // Roda as 24 horas passo a passo e guarda, por hora e por barra, as tensões e potências.
-    // pararNaHora deixa o circuito resolvido naquela hora (para exportar relatórios/perfil).
-    public ResultadoDia SimularDia(double fator, IReadOnlyList<Bateria>? baterias = null, int pararNaHora = 24) =>
-        ComReinicio(() => SimularDiaUmaVez(fator, baterias, pararNaHora));
+    // Roda o dia passo a passo (Config.Passos, de Config.ResolucaoMin) e guarda, por passo e por barra, as tensões e
+    // potências. pararNoPasso deixa o circuito resolvido naquele passo (para exportar relatórios/perfil).
+    public ResultadoDia SimularDia(double fator, IReadOnlyList<Bateria>? baterias = null, int pararNoPasso = 0) =>
+        ComReinicio(() => SimularDiaUmaVez(fator, baterias, pararNoPasso > 0 ? pararNoPasso : Config.Passos));
 
-    ResultadoDia SimularDiaUmaVez(double fator, IReadOnlyList<Bateria>? baterias, int pararNaHora)
+    ResultadoDia SimularDiaUmaVez(double fator, IReadOnlyList<Bateria>? baterias, int pararNoPasso)
     {
         double kwGd = MontarCircuito(fator, baterias);
         var circ = dss.ActiveCircuit;
@@ -331,21 +344,21 @@ public class Simulador
         var horas = new List<ResultadoHora>();
         double vMax = double.MinValue, vMin = double.MaxValue;
         string noMax = "", noMin = "";
-        int horaMax = 0, horaMin = 0;
+        int passoMax = 0, passoMin = 0;
         MapaNos? mapa = null;
 
-        for (int passo = 1; passo <= pararNaHora; passo++)
+        for (int passo = 1; passo <= pararNoPasso; passo++)
         {
             // Erros de controle (ex.: "Max Control Iterations Exceeded") também contam como não convergência
             try { dss.Text.Command = "Solve"; }
             catch (Exception e) when (e is not NaoConvergiuException)
             {
-                throw new NaoConvergiuException($"{e.Message} (fator={fator:F4}, hora={passo})");
+                throw new NaoConvergiuException($"{e.Message} (fator={fator:F4}, {Config.Relogio(passo)})");
             }
             if (!circ.Solution.Converged)
-                throw new NaoConvergiuException($"Não convergiu (fator={fator:F4}, hora={passo}){NoSuspeito()}");
+                throw new NaoConvergiuException($"Não convergiu (fator={fator:F4}, {Config.Relogio(passo)}){NoSuspeito()}");
 
-            int hora = circ.Solution.Hour;
+            passoResolvido = passo;
             mapa ??= new MapaNos(circ.AllNodeNames);   // a lista de nós não muda durante o dia
             string[] nos = mapa.Nomes;
             double[] pu = circ.AllBusVmagPu;
@@ -364,8 +377,8 @@ public class Simulador
 
                 vMaxHora = Math.Max(vMaxHora, pu[k]);
                 vMinHora = Math.Min(vMinHora, pu[k]);
-                if (pu[k] > vMax) { vMax = pu[k]; noMax = nos[k]; horaMax = hora; }
-                if (pu[k] < vMin) { vMin = pu[k]; noMin = nos[k]; horaMin = hora; }
+                if (pu[k] > vMax) { vMax = pu[k]; noMax = nos[k]; passoMax = passo; }
+                if (pu[k] < vMin) { vMin = pu[k]; noMin = nos[k]; passoMin = passo; }
             }
 
             double pGd = 0;
@@ -385,13 +398,13 @@ public class Simulador
                 double[] s = circ.ActiveCktElement.Powers;
                 for (int k = 0; k < s.Length; k += 2) pBat -= s[k];
             }
-            horas.Add(new ResultadoHora(hora, vMaxHora, vMinHora, pSub, pGd, perdas, pBat,
+            horas.Add(new ResultadoHora(passo, vMaxHora, vMinHora, pSub, pGd, perdas, pBat,
                                         med.ExcSup, med.ExcInf, med.SomaSup, med.SomaInf));
         }
         // Barra desligada o dia inteiro: Vmax e Vmin = 0 (os relatórios a mostram como "desligada")
         foreach (var barra in vMaxBarra.Keys)
             vMinBarra.TryAdd(barra, 0);
-        return new ResultadoDia(fator, kwGd, vMax, noMax, horaMax, vMin, noMin, horaMin, vMaxBarra, vMinBarra, horas)
+        return new ResultadoDia(fator, kwGd, vMax, noMax, passoMax, vMin, noMin, passoMin, vMaxBarra, vMinBarra, horas)
         {
             Baterias = baterias ?? [],
         };
@@ -410,19 +423,166 @@ public class Simulador
                "a essa barra no .dss e, se for dado ruim, desligue-os com --desativar <Classe.Nome,...>";
     }
 
-    // Modo diário em passos de 1 h, a partir da hora 0 (cada Solve avança uma hora)
+    // Modo diário em passos de Config.ResolucaoMin, a partir da hora 0 (cada Solve avança um passo). Com a curva de
+    // carga da BDGD (96 pontos de 15 min), o passo k de 15 min resolve exatamente o ponto k dela.
     void IniciarDia()
     {
-        dss.Text.Command = "Set Mode=Daily Number=1 StepSize=1h";
+        Cmd($"Set Mode=Daily Number=1 StepSize={Config.ResolucaoMin}m");
         dss.Text.Command = "Set Hour=0";
+        passoResolvido = 0;
     }
 
-    // ---------- Teste com nuvens ----------
-    // O dia em passos de 1 minuto, com a geração solar multiplicada a cada minuto pelo fator de nuvem (veja
-    // Nuvens). Solar: os PVSystem e os Generator com curva diária de FV (a GD da BDGD). As baterias seguem o
-    // mesmo despacho horário, sem reagir às nuvens; o volt-var dos inversores age a cada minuto.
-    public ResultadoNuvem SimularMinutos(string nome, double fator, IReadOnlyList<Bateria>? baterias, double[] nuvem) =>
-        ComReinicio(() => SimularMinutosUmaVez(nome, fator, baterias, nuvem));
+    // Último passo do dia resolvido (o estado atual do circuito, lido por ColetarPerfil)
+    int passoResolvido;
+
+    // Trafos (potência no enrolamento 1 / kVA) e linhas (maior corrente de fase / normamps) acima de 100 % nos
+    // passos pedidos; de cada elemento, o pior carregamento. Os reguladores e as chaves ficam de fora.
+    public List<PreDiagnostico.Elemento> ElementosSobrecarregados(double fator, IReadOnlyList<Bateria>? baterias, IEnumerable<int> passos) =>
+        ComReinicio(() =>
+        {
+            var piores = new Dictionary<string, PreDiagnostico.Elemento>();
+            void Guardar(string nome, string tipo, double pct, int passo)
+            {
+                if (pct > 100 && (!piores.TryGetValue(nome, out var e) || pct > e.CarregamentoPct))
+                    piores[nome] = new PreDiagnostico.Elemento(nome, tipo, pct, passo);
+            }
+            foreach (int passo in passos)
+            {
+                SimularDiaUmaVez(fator, baterias, passo);
+                var circ = dss.ActiveCircuit;
+                var reguladores = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = circ.RegControls.First; i != 0; i = circ.RegControls.Next)
+                    reguladores.Add(circ.RegControls.Transformer);
+                for (int i = circ.Transformers.First; i != 0; i = circ.Transformers.Next)
+                {
+                    if (reguladores.Contains(circ.Transformers.Name) || !circ.ActiveCktElement.Enabled) continue;
+                    circ.Transformers.Wdg = 1;
+                    double kva = circ.Transformers.kVA;
+                    double[] s = circ.ActiveCktElement.Powers;
+                    int n = circ.ActiveCktElement.NumConductors;
+                    double p = 0, q = 0;
+                    for (int k = 0; k < n && 2 * k + 1 < s.Length; k++) { p += s[2 * k]; q += s[2 * k + 1]; }
+                    if (kva > 0) Guardar(circ.Transformers.Name, "Transformador", 100 * Math.Sqrt(p * p + q * q) / kva, passo);
+                }
+                for (int i = circ.Lines.First; i != 0; i = circ.Lines.Next)
+                {
+                    if (circ.Lines.IsSwitch || !circ.ActiveCktElement.Enabled || circ.Lines.NormAmps <= 0) continue;
+                    double[] c = circ.ActiveCktElement.CurrentsMagAng;
+                    double amps = 0;
+                    for (int k = 0; k < circ.Lines.Phases && 2 * k < c.Length; k++) amps = Math.Max(amps, c[2 * k]);
+                    Guardar(circ.Lines.Name, "Linha", 100 * amps / circ.Lines.NormAmps, passo);
+                }
+            }
+            return piores.Values.ToList();
+        });
+
+    // ---------- Bateria como gerador numa falta (veja Ilhamento) ----------
+    // A ilha de uma barra: as barras que continuam ligadas a ela quando a proteção a montante abre. A busca anda pelas
+    // linhas e para nas chaves (UNSE da BDGD, switch=yes) e nas barras de referência (a subestação); numa barra de BT,
+    // para também nos trafos: a ilha é o circuito de BT do trafo, separado dele por um dispositivo que a rede ainda
+    // não tem (veja Ilhamento). Cargas e GD da ilha: P e Q de cada passo do dia típico, sem as baterias.
+    public record Ilha(string Barra, int Barras, int Cargas, bool Subestacao, double[] CargaKw, double[] CargaKvar, double[] GdKw);
+
+    public List<Ilha> Ilhas(IReadOnlyList<string> barras) => ComReinicio(() => IlhasUmaVez(barras));
+
+    List<Ilha> IlhasUmaVez(IReadOnlyList<string> barrasBateria)
+    {
+        MontarCircuito(0);
+        var circ = dss.ActiveCircuit;
+        var ligacoes = new Dictionary<string, List<(string Barra, bool Trafo)>>();
+        void Ligar(string a, string b, bool trafo)
+        {
+            if (a == b) return;
+            (ligacoes.TryGetValue(a, out var la) ? la : ligacoes[a] = []).Add((b, trafo));
+            (ligacoes.TryGetValue(b, out var lb) ? lb : ligacoes[b] = []).Add((a, trafo));
+        }
+        for (int i = circ.Lines.First; i != 0; i = circ.Lines.Next)
+            if (circ.ActiveCktElement.Enabled && !circ.Lines.IsSwitch)
+                Ligar(NomeBarra(circ.Lines.Bus1), NomeBarra(circ.Lines.Bus2), false);
+        for (int i = circ.Transformers.First; i != 0; i = circ.Transformers.Next)
+        {
+            if (!circ.ActiveCktElement.Enabled) continue;
+            var barras = circ.ActiveCktElement.BusNames.Select(NomeBarra).Distinct().ToArray();
+            for (int k = 1; k < barras.Length; k++) Ligar(barras[0], barras[k], true);
+        }
+
+        var referencia = new HashSet<string>(Config.BarrasIgnoradas);
+        var membros = new List<HashSet<string>>();
+        var subestacao = new List<bool>();
+        foreach (string inicio in barrasBateria)
+        {
+            bool bt = Config.KvBaseLL.TryGetValue(inicio, out double kv) && kv < 1.0;
+            var ilha = new HashSet<string> { inicio };
+            var fila = new Queue<string>([inicio]);
+            bool chegouNaSubestacao = false;
+            while (fila.Count > 0)
+                foreach (var (vizinha, trafo) in ligacoes.GetValueOrDefault(fila.Dequeue(), []))
+                {
+                    if (trafo && bt) continue;
+                    if (referencia.Contains(vizinha)) { chegouNaSubestacao = true; continue; }
+                    if (ilha.Add(vizinha)) fila.Enqueue(vizinha);
+                }
+            membros.Add(ilha);
+            subestacao.Add(chegouNaSubestacao);
+        }
+
+        // Cargas e geradores de cada ilha (uma barra pode estar em mais de uma ilha)
+        var cargas = new List<(string Nome, List<int> Ilhas)>();
+        for (int i = circ.Loads.First; i != 0; i = circ.Loads.Next)
+        {
+            string barra = NomeBarra(circ.ActiveCktElement.BusNames[0]);
+            var dentro = Enumerable.Range(0, membros.Count).Where(j => membros[j].Contains(barra)).ToList();
+            if (dentro.Count > 0 && circ.ActiveCktElement.Enabled) cargas.Add(($"Load.{circ.Loads.Name}", dentro));
+        }
+        var geradores = new List<(string Nome, List<int> Ilhas)>();
+        void GuardarGerador(string nome)
+        {
+            string barra = NomeBarra(circ.ActiveCktElement.BusNames[0]);
+            var dentro = Enumerable.Range(0, membros.Count).Where(j => membros[j].Contains(barra)).ToList();
+            if (dentro.Count > 0) geradores.Add((nome, dentro));
+        }
+        for (int i = circ.Generators.First; i != 0; i = circ.Generators.Next) GuardarGerador($"Generator.{circ.Generators.Name}");
+        for (int i = circ.PVSystems.First; i != 0; i = circ.PVSystems.Next) GuardarGerador($"PVSystem.{circ.PVSystems.Name}");
+
+        int n = Config.Passos;
+        var p = membros.Select(_ => new double[n]).ToList();
+        var q = membros.Select(_ => new double[n]).ToList();
+        var gd = membros.Select(_ => new double[n]).ToList();
+        IniciarDia();
+        for (int passo = 1; passo <= n; passo++)
+        {
+            try { dss.Text.Command = "Solve"; }
+            catch (Exception e) when (e is not NaoConvergiuException)
+            {
+                throw new NaoConvergiuException($"{e.Message} (ilhas, {Config.Relogio(passo)})");
+            }
+            foreach (var (nome, ilhas) in cargas)
+            {
+                circ.SetActiveElement(nome);
+                double[] s = circ.ActiveCktElement.Powers;
+                double kw = 0, kvar = 0;
+                for (int k = 0; k + 1 < s.Length; k += 2) { kw += s[k]; kvar += s[k + 1]; }
+                foreach (int j in ilhas) { p[j][passo - 1] += kw; q[j][passo - 1] += kvar; }
+            }
+            foreach (var (nome, ilhas) in geradores)
+            {
+                circ.SetActiveElement(nome);
+                double[] s = circ.ActiveCktElement.Powers;
+                double kw = 0;
+                for (int k = 0; k < s.Length; k += 2) kw -= s[k];
+                foreach (int j in ilhas) gd[j][passo - 1] += kw;
+            }
+        }
+        return barrasBateria.Select((b, j) => new Ilha(b, membros[j].Count, cargas.Count(c => c.Ilhas.Contains(j)), subestacao[j],
+                                                        p[j], q[j], gd[j])).ToList();
+    }
+
+    // ---------- Teste da solução em outros dias ----------
+    // O dia em passos de 1 minuto, com a geração solar de cada usina multiplicada a cada minuto pelo céu que ela vê
+    // (veja PerfilSol e AtrasosSolares). Solar: os PVSystem e os Generator com curva diária de FV (a GD da BDGD). As
+    // baterias seguem o mesmo despacho do dia típico, sem reagir ao céu; o volt-var dos inversores age a cada minuto.
+    public ResultadoNuvem SimularMinutos(string nome, double fator, IReadOnlyList<Bateria>? baterias, DiaTeste dia) =>
+        ComReinicio(() => SimularMinutosUmaVez(nome, fator, baterias, dia));
 
     public int ContarFontesSolares(double fator)
     {
@@ -431,30 +591,58 @@ public class Simulador
         return pvs.Count + geradores.Count;
     }
 
-    // Nome e valor de base (irradiância do PVSystem, kW do Generator) de cada fonte solar do circuito montado
-    (List<(string Nome, double Irradiancia)> Pvs, List<(string Nome, double Kw)> Geradores) FontesSolares()
+    // Nome, valor de base (irradiância do PVSystem, kW do Generator) e barra de cada fonte solar do circuito montado
+    (List<(string Nome, double Irradiancia, string Barra)> Pvs, List<(string Nome, double Kw, string Barra)> Geradores) FontesSolares()
     {
         var circ = dss.ActiveCircuit;
-        var pvs = new List<(string, double)>();
+        var pvs = new List<(string, double, string)>();
         for (int i = circ.PVSystems.First; i != 0; i = circ.PVSystems.Next)
-            pvs.Add((circ.PVSystems.Name, circ.PVSystems.Irradiance));
-        var geradores = new List<(string, double)>();
+            pvs.Add((circ.PVSystems.Name, circ.PVSystems.Irradiance, NomeBarra(circ.ActiveCktElement.BusNames[0])));
+        var geradores = new List<(string, double, string)>();
         for (int i = circ.Generators.First; i != 0; i = circ.Generators.Next)
         {
             // O kW de base vem da propriedade: antes do primeiro Solve, Generators.kW lê a saída (0)
             var propriedades = circ.ActiveCktElement.Properties;
             string curva = propriedades["daily"].Val;
             if (curva.Contains("pv", StringComparison.OrdinalIgnoreCase) || curva.Contains("solar", StringComparison.OrdinalIgnoreCase))
-                geradores.Add((circ.Generators.Name, double.Parse(propriedades["kW"].Val, System.Globalization.CultureInfo.InvariantCulture)));
+                geradores.Add((circ.Generators.Name, double.Parse(propriedades["kW"].Val, System.Globalization.CultureInfo.InvariantCulture),
+                               NomeBarra(circ.ActiveCktElement.BusNames[0])));
         }
         return (pvs, geradores);
     }
 
-    ResultadoNuvem SimularMinutosUmaVez(string nome, double fator, IReadOnlyList<Bateria>? baterias, double[] nuvem)
+    // Atraso (s) com que cada barra vê o céu da referência: a nuvem anda a Config.VelocidadeNuvem no rumo
+    // Config.RumoNuvem, e a barra que ela alcança primeiro tem atraso 0. Posição: as coordenadas das barras quando
+    // estão em graus (BDGD: longitude e latitude, buscoords); sem elas, a distância elétrica até a subestação (a
+    // nuvem "andando" ao longo da rede, sem rumo). Chamar depois de um Solve (a distância vem da zona do medidor).
+    Dictionary<string, double> AtrasosSolares(IEnumerable<string> barras)
     {
-        MontarCircuito(fator, baterias);
+        var circ = dss.ActiveCircuit;
+        var posicoes = barras.Distinct().Select(b =>
+        {
+            circ.SetActiveBus(b);
+            var bus = circ.ActiveBus;
+            return (Barra: b, bus.Coorddefined, X: bus.x, Y: bus.y, bus.Distance);
+        }).ToList();
+        if (posicoes.Count == 0) return [];
+
+        bool graus = posicoes.All(p => p.Coorddefined && Math.Abs(p.X) <= 180 && Math.Abs(p.Y) <= 90 && (p.X != 0 || p.Y != 0))
+                     && posicoes.Max(p => p.X) - posicoes.Min(p => p.X) < 1 && posicoes.Max(p => p.Y) - posicoes.Min(p => p.Y) < 1;
+        double rumo = Config.RumoNuvem * Math.PI / 180;   // a partir do norte, sentido horário
+        double lat0 = posicoes.Average(p => p.Y) * Math.PI / 180;
+        var metros = posicoes.Select(p => graus
+            ? (p.Barra, M: (p.X * 111_320 * Math.Cos(lat0)) * Math.Sin(rumo) + (p.Y * 110_540) * Math.Cos(rumo))
+            : (p.Barra, M: 1000 * p.Distance)).ToList();
+        double inicio = metros.Min(p => p.M);
+        return metros.ToDictionary(p => p.Barra, p => (p.M - inicio) / Config.VelocidadeNuvem);
+    }
+
+    ResultadoNuvem SimularMinutosUmaVez(string nome, double fator, IReadOnlyList<Bateria>? baterias, DiaTeste dia)
+    {
+        MontarCircuito(fator, baterias, dia.Dss);
         var circ = dss.ActiveCircuit;
         var (pvs, geradores) = FontesSolares();
+        if (dia.MultCarga != 1) Cmd($"Set LoadMult={dia.MultCarga}");
         dss.Text.Command = "Set Mode=Daily Number=1 StepSize=1m";
         dss.Text.Command = "Set Hour=0";
 
@@ -462,22 +650,30 @@ public class Simulador
         double vMax = double.MinValue, vMin = double.MaxValue, maiorVariacao = 0;
         int minutoVMax = 0, minutoVMin = 0, minutoVariacao = 0;
         string noVariacao = "";
-        int minutosSobre = 0, minutosSub = 0, minutosVariacao = 0, operacoesTap = 0;
+        int minutosSobre = 0, minutosSub = 0, minutosVariacao = 0, operacoesTap = 0, intervalos10Fora = 0;
         MapaNos? mapa = null;
-        double[]? anterior = null;
-        int[]? tapsAnteriores = null;
+        double[]? anterior = null, soma10 = null;
+        int[]? tapsAnteriores = null, fora10 = null, minutosVivos10 = null;
+        // O atraso de cada usina sai depois do primeiro Solve (a distância precisa da zona do medidor); à meia-noite
+        // o sol é zero, então o primeiro minuto não depende dele
+        Dictionary<string, double>? atraso = null;
 
         for (int m = 0; m < Nuvens.Minutos; m++)
         {
-            foreach (var (pv, irradiancia) in pvs)
+            double somaFator = 0;
+            foreach (var (pv, irradiancia, barra) in pvs)
             {
+                double f = dia.Sol.Fator(m, atraso?[barra] ?? 0);
+                somaFator += f;
                 circ.PVSystems.Name = pv;
-                circ.PVSystems.Irradiance = irradiancia * nuvem[m];
+                circ.PVSystems.Irradiance = irradiancia * f;
             }
-            foreach (var (gerador, kw) in geradores)
+            foreach (var (gerador, kw, barra) in geradores)
             {
+                double f = dia.Sol.Fator(m, atraso?[barra] ?? 0);
+                somaFator += f;
                 circ.Generators.Name = gerador;
-                circ.Generators.kW = kw * nuvem[m];
+                circ.Generators.kW = kw * f;
             }
             try { dss.Text.Command = "Solve"; }
             catch (Exception e) when (e is not NaoConvergiuException)
@@ -486,12 +682,35 @@ public class Simulador
             }
             if (!circ.Solution.Converged)
                 throw new NaoConvergiuException($"Não convergiu ({nome}, minuto {m + 1}){NoSuspeito()}");
+            atraso ??= AtrasosSolares(pvs.Select(p => p.Barra).Concat(geradores.Select(g => g.Barra)));
 
             mapa ??= new MapaNos(circ.AllNodeNames);
             double[] pu = circ.AllBusVmagPu;
             var med = mapa.Medir(pu);
             if (med.ExcSup > 0) minutosSobre++;
             if (med.ExcInf > 0) minutosSub++;
+
+            // Médias de 10 minutos de cada nó (PRODIST); nó desligado em algum minuto entra só com os minutos ligado
+            soma10 ??= new double[pu.Length];
+            fora10 ??= new int[pu.Length];
+            minutosVivos10 ??= new int[pu.Length];
+            for (int k = 0; k < pu.Length; k++)
+                if (pu[k] > 0) { soma10[k] += pu[k]; minutosVivos10[k]++; }
+            if (m % 10 == 9)
+            {
+                bool algumFora = false;
+                for (int k = 0; k < pu.Length; k++)
+                {
+                    if (mapa.Usar[k] && minutosVivos10[k] > 0)
+                    {
+                        double media = soma10[k] / minutosVivos10[k];
+                        if (media > mapa.Sup[k] || media < mapa.Inf[k]) { fora10[k]++; algumFora = true; }
+                    }
+                    soma10[k] = 0;
+                    minutosVivos10[k] = 0;
+                }
+                if (algumFora) intervalos10Fora++;
+            }
 
             double vMaxMin = double.MinValue, vMinMin = double.MaxValue;
             bool variacaoRapida = false;
@@ -520,7 +739,7 @@ public class Simulador
             double pGd = 0;
             for (int i = circ.PVSystems.First; i != 0; i = circ.PVSystems.Next)
                 pGd += circ.PVSystems.kW;
-            foreach (var (gerador, _) in geradores)
+            foreach (var (gerador, _, _) in geradores)
             {
                 circ.SetActiveElement($"Generator.{gerador}");
                 double[] s = circ.ActiveCktElement.Powers;
@@ -533,10 +752,15 @@ public class Simulador
                 double[] s = circ.ActiveCktElement.Powers;
                 for (int k = 0; k < s.Length; k += 2) pBat -= s[k];
             }
-            minutos.Add(new MinutoNuvem(m + 1, nuvem[m], vMaxMin, vMinMin, -circ.TotalPower[0], pGd, pBat, operacoesTap));
+            int fontes = pvs.Count + geradores.Count;
+            minutos.Add(new MinutoNuvem(m + 1, fontes > 0 ? somaFator / fontes : dia.Sol.Fator(m, 0), vMaxMin, vMinMin,
+                                        -circ.TotalPower[0], pGd, pBat, operacoesTap));
         }
+        int pior = fora10 is null ? -1 : Array.IndexOf(fora10, fora10.Max());
         return new ResultadoNuvem(nome, vMax, minutoVMax, vMin, minutoVMin, minutosSobre, minutosSub, 100 * maiorVariacao, minutoVariacao,
-                                  noVariacao, minutosVariacao, tapsAnteriores?.Length ?? 0, operacoesTap, minutos);
+                                  noVariacao, minutosVariacao, tapsAnteriores?.Length ?? 0, operacoesTap, intervalos10Fora,
+                                  pior < 0 ? 0 : 100.0 * fora10![pior] / (Nuvens.Minutos / 10), pior < 0 || fora10![pior] == 0 ? "" : mapa!.Nomes[pior],
+                                  minutos);
     }
 
     // Limites de cada nó, calculados UMA vez por lista de nós (o nome da barra, se ela é ignorada e os
@@ -585,20 +809,20 @@ public class Simulador
         }
     }
 
-    // Uma passada do dia (da TRIAGEM, veja Motores.Triagem): nas horas pedidas, congela os controles, passa
+    // Uma passada do dia (da TRIAGEM, veja Motores.Triagem): nos passos pedidos, congela os controles, passa
     // a sonda por cada barra e acumula peso x (redução relativa da violação). Depois desliga a sonda e
     // segue o dia normalmente.
     public Dictionary<string, double> SondarHoras(double fator, IReadOnlyList<Bateria> baterias,
-                                                  List<(int hora, bool sobre, double peso)> horas,
+                                                  List<(int passo, bool sobre, double peso)> passos,
                                                   IReadOnlyList<string> barras, double kwSonda) =>
-        ComReinicio(() => SondarHorasUmaVez(fator, baterias, horas, barras, kwSonda));
+        ComReinicio(() => SondarHorasUmaVez(fator, baterias, passos, barras, kwSonda));
 
     Dictionary<string, double> SondarHorasUmaVez(double fator, IReadOnlyList<Bateria> baterias,
-                                                 List<(int hora, bool sobre, double peso)> horas,
+                                                 List<(int passo, bool sobre, double peso)> passos,
                                                  IReadOnlyList<string> barras, double kwSonda)
     {
         var pontos = barras.ToDictionary(b => b, _ => 0.0);
-        if (horas.Count == 0 || barras.Count == 0) return pontos;
+        if (passos.Count == 0 || barras.Count == 0) return pontos;
 
         MontarCircuito(fator, baterias);
         var circ = dss.ActiveCircuit;
@@ -606,15 +830,14 @@ public class Simulador
         double kvarSonda = Config.VoltVar ? kwSonda : 0;
         double kwSonda1 = KwSondaMonofasica, kvarSonda1 = Config.VoltVar ? kwSonda1 : 0;
         var criados = new HashSet<string>();
-        int ultima = horas.Max(h => h.hora);
+        int ultimo = passos.Max(h => h.passo);
         MapaNos? mapa = null;
 
-        for (int passo = 1; passo <= ultima; passo++)
+        for (int passo = 1; passo <= ultimo; passo++)
         {
             try { dss.Text.Command = "Solve"; }
-            catch (Exception e) { throw new NaoConvergiuException($"{e.Message} (triagem, hora={passo})"); }
-            int hora = circ.Solution.Hour;
-            var aqui = horas.Where(h => h.hora == hora).ToList();
+            catch (Exception e) { throw new NaoConvergiuException($"{e.Message} (triagem, {Config.Relogio(passo)})"); }
+            var aqui = passos.Where(h => h.passo == passo).ToList();
             if (aqui.Count == 0) continue;
 
             int modoControle = circ.Solution.ControlMode;
@@ -674,33 +897,32 @@ public class Simulador
     // sonda puxaria (carga trifásica em delta), sai a nota de cada barra.
     // É uma aproximação (as cargas não são lineares), por isso só escolhe quais barras vão para a sonda.
     public Dictionary<string, double> SensibilidadeLinear(double fator, IReadOnlyList<Bateria> baterias,
-                                                          List<(int hora, bool sobre, double peso)> horas,
+                                                          List<(int passo, bool sobre, double peso)> passos,
                                                           IReadOnlyList<string> barras, double kwSonda) =>
-        ComReinicio(() => SensibilidadeLinearUmaVez(fator, baterias, horas, barras, kwSonda));
+        ComReinicio(() => SensibilidadeLinearUmaVez(fator, baterias, passos, barras, kwSonda));
 
     Dictionary<string, double> SensibilidadeLinearUmaVez(double fator, IReadOnlyList<Bateria> baterias,
-                                                         List<(int hora, bool sobre, double peso)> horas,
+                                                         List<(int passo, bool sobre, double peso)> passos,
                                                          IReadOnlyList<string> barras, double kwSonda)
     {
         var pontos = barras.ToDictionary(b => b, _ => 0.0);
-        if (horas.Count == 0 || barras.Count == 0) return pontos;
+        if (passos.Count == 0 || barras.Count == 0) return pontos;
 
         MontarCircuito(fator, baterias);
         var circ = dss.ActiveCircuit;
         IniciarDia();
         var sonda = new System.Numerics.Complex(kwSonda, Config.VoltVar ? kwSonda : 0) * 1000 / 3;   // VA por ramo do delta
         var sonda1 = new System.Numerics.Complex(KwSondaMonofasica, Config.VoltVar ? KwSondaMonofasica : 0) * 1000;   // VA, fase-neutro
-        int ultima = horas.Max(h => h.hora);
+        int ultimo = passos.Max(h => h.passo);
         MapaNos? mapa = null;
         Dictionary<string, int>? indice = null;
         int fontes = 0;
 
-        for (int passo = 1; passo <= ultima; passo++)
+        for (int passo = 1; passo <= ultimo; passo++)
         {
             try { dss.Text.Command = "Solve"; }
-            catch (Exception e) { throw new NaoConvergiuException($"{e.Message} (triagem, hora={passo})"); }
-            int hora = circ.Solution.Hour;
-            var aqui = horas.Where(h => h.hora == hora).ToList();
+            catch (Exception e) { throw new NaoConvergiuException($"{e.Message} (triagem, {Config.Relogio(passo)})"); }
+            var aqui = passos.Where(h => h.passo == passo).ToList();
             if (aqui.Count == 0) continue;
 
             int modoControle = circ.Solution.ControlMode;
@@ -794,7 +1016,7 @@ public class Simulador
         return v;
     }
 
-    // Lê o estado atual do circuito (após SimularDia com pararNaHora) e monta o perfil por distância.
+    // Lê o estado atual do circuito (após SimularDia com pararNoPasso) e monta o perfil por distância.
     public Perfil ColetarPerfil(string nome)
     {
         var circ = dss.ActiveCircuit;
@@ -832,7 +1054,7 @@ public class Simulador
                     trechos.Add(new TrechoPerfil(fase, a.DistKm, a.Pu, b.DistKm, b.Pu));
             }
         }
-        return new Perfil(nome, circ.Solution.Hour, pontos.Values.ToList(), trechos);
+        return new Perfil(nome, passoResolvido, pontos.Values.ToList(), trechos);
     }
 
     public void ExportarRelatoriosOpenDss(string pasta)

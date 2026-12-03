@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 
 namespace ProjetoDSS;
 
@@ -54,13 +54,13 @@ public sealed class Motores
         return [.. dias.Select((r, i) => new Saida(r, erros[i]))];
     }
 
-    // Os dias em passos de 1 minuto do teste com nuvens, distribuídos como em Simular. Um caso que não converge
-    // sai como null, com o erro.
+    // Os dias em passos de 1 minuto do teste da solução em outros dias, distribuídos como em Simular. Um caso que
+    // não converge sai como null, com o erro.
     public (ResultadoNuvem? Resultado, Exception? Erro)[] SimularNuvens(double fator,
-        IReadOnlyList<(string Nome, IReadOnlyList<Bateria>? Baterias, double[] Nuvem)> casos)
+        IReadOnlyList<(string Nome, IReadOnlyList<Bateria>? Baterias, DiaTeste Dia)> casos)
     {
         var (resultados, erros) = Distribuir(casos.Count,
-            (sim, i) => sim.SimularMinutos(casos[i].Nome, fator, casos[i].Baterias, casos[i].Nuvem),
+            (sim, i) => sim.SimularMinutos(casos[i].Nome, fator, casos[i].Baterias, casos[i].Dia),
             i => TemInvControl(casos[i].Baterias));
         return [.. resultados.Select((r, i) => (r, erros[i]))];
     }
@@ -106,7 +106,9 @@ public sealed class Motores
     //
     // Sensibilidade ponderada no tempo (ideia de matriz de sensibilidade com peso temporal): usa as
     // N piores horas de cada tipo, com peso = violação daquela hora / violação das N horas. Cada tipo
-    // soma no máximo 1, então sobre e subtensão pesam igual. Nota final da barra: 0 a 2.
+    // soma no máximo 1, então sobre e subtensão pesam igual. Nota final da barra: 0 a 2. Com passos menores
+    // que 1 h, cada hora entra pelo seu pior passo: os N piores passos seriam quase sempre quartos de hora
+    // vizinhos do mesmo pico, e a triagem perderia os outros horários.
     //
     // Custo: todas as horas são medidas numa ÚNICA passada do dia (as sondas não alteram o estado das
     // baterias nem os taps). Em redes grandes, as horas extras só são medidas nas barras mais promissoras
@@ -119,20 +121,23 @@ public sealed class Motores
     public Dictionary<string, double> Triagem(double fator, IReadOnlyList<Bateria> baterias, ResultadoDia r,
                                               IReadOnlyList<string> candidatas, double kwSonda, int manter)
     {
-        var horas = new List<(int hora, bool sobre, double peso, bool pior)>();
+        var horas = new List<(int passo, bool sobre, double peso, bool pior)>();
         foreach (bool sobre in new[] { true, false })
         {
-            var piores = r.Horas.Select(h => (h.Hora, exc: sobre ? h.SomaExcSup : h.SomaExcInf))
-                                .Where(x => x.exc > 0).OrderByDescending(x => x.exc)
+            var piores = r.Horas.Select(h => (h.Passo, exc: sobre ? h.SomaExcSup : h.SomaExcInf))
+                                .Where(x => x.exc > 0)
+                                .GroupBy(x => (int)Math.Ceiling(x.Passo * Config.PassoH))
+                                .Select(g => g.MaxBy(x => x.exc))
+                                .OrderByDescending(x => x.exc)
                                 .Take(Config.HorasSensibilidade).ToList();
             double total = piores.Sum(x => x.exc);
             for (int i = 0; i < piores.Count; i++)
-                horas.Add((piores[i].Hora, sobre, piores[i].exc / total, i == 0));
+                horas.Add((piores[i].Passo, sobre, piores[i].exc / total, i == 0));
         }
 
         if (Config.PreSelecaoTriagem > 0 && candidatas.Count > Config.PreSelecaoTriagem)
         {
-            var linear = principal.SensibilidadeLinear(fator, baterias, horas.Select(h => (h.hora, h.sobre, h.peso)).ToList(),
+            var linear = principal.SensibilidadeLinear(fator, baterias, horas.Select(h => (h.passo, h.sobre, h.peso)).ToList(),
                                                        candidatas, kwSonda);
             // Só filtra: as escolhidas seguem na ordem original. Com a violação já pequena, a sonda dá a nota
             // máxima a muitas barras, e o desempate é essa ordem; reordenar pela conta linear mudaria as
@@ -143,12 +148,12 @@ public sealed class Motores
 
         // Circuito pequeno: todas as horas em todas as barras, numa passada
         if (candidatas.Count <= 2 * manter)
-            return Sondar(fator, baterias, horas.Select(h => (h.hora, h.sobre, h.peso)).ToList(), candidatas, kwSonda);
+            return Sondar(fator, baterias, horas.Select(h => (h.passo, h.sobre, h.peso)).ToList(), candidatas, kwSonda);
 
         // Circuito grande: 1ª passada só na pior hora de cada tipo (todas as barras);
         // 2ª passada nas demais horas, só nas 2 x 'manter' barras melhores da 1ª
-        var piorHora = horas.Where(h => h.pior).Select(h => (h.hora, h.sobre, h.peso)).ToList();
-        var resto = horas.Where(h => !h.pior).Select(h => (h.hora, h.sobre, h.peso)).ToList();
+        var piorHora = horas.Where(h => h.pior).Select(h => (h.passo, h.sobre, h.peso)).ToList();
+        var resto = horas.Where(h => !h.pior).Select(h => (h.passo, h.sobre, h.peso)).ToList();
         var etapa1 = Sondar(fator, baterias, piorHora, candidatas, kwSonda);
         if (resto.Count == 0) return etapa1;
         var melhores = etapa1.OrderByDescending(p => p.Value).Take(2 * manter).Select(p => p.Key).ToList();
@@ -166,14 +171,14 @@ public sealed class Motores
     const int TrechosTriagem = 4, MinimoPorTrecho = 8;
 
     Dictionary<string, double> Sondar(double fator, IReadOnlyList<Bateria> baterias,
-                                      List<(int hora, bool sobre, double peso)> horas,
+                                      List<(int passo, bool sobre, double peso)> passos,
                                       IReadOnlyList<string> barras, double kwSonda)
     {
         int trechos = Math.Clamp(barras.Count / MinimoPorTrecho, 1, TrechosTriagem);
         var (partes, erros) = Distribuir(trechos, (sim, t) =>
         {
             int inicio = t * barras.Count / trechos, fim = (t + 1) * barras.Count / trechos;
-            return sim.SondarHoras(fator, baterias, horas, barras.Skip(inicio).Take(fim - inicio).ToList(), kwSonda);
+            return sim.SondarHoras(fator, baterias, passos, barras.Skip(inicio).Take(fim - inicio).ToList(), kwSonda);
         }, _ => TemInvControl(baterias));
 
         if (erros.FirstOrDefault(e => e is not null) is { } erro) throw erro;
@@ -231,7 +236,7 @@ public sealed class Motores
             }
             var r = prontos[meio].Valor;
             testados.Add(r);
-            Console.WriteLine($"fator={r.Fator,7:F4} | GD={r.KwGd,8:F1} kW | Vmax={r.VMax:F4} pu ({r.NoVMax}, {r.HoraVMax}h)" +
+            Console.WriteLine($"fator={r.Fator,7:F4} | GD={r.KwGd,8:F1} kW | Vmax={r.VMax:F4} pu ({r.NoVMax}, {Config.Relogio(r.PassoVMax)})" +
                               (r.Violou ? "  viola" : "  ok"));
             if (r.Violou) violou = r; else ok = r;
         }

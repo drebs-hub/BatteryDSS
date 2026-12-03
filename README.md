@@ -35,6 +35,13 @@ processador). O número de threads muda só o tempo, não o resultado. Com o vol
 quando nos motores extras (`--sem-voltvar` libera o paralelismo). Em alimentadores com milhares de
 barras, uma conta linear pré-seleciona as 300 mais promissoras para a triagem (`--pre-selecao`).
 
+**Resolução do dia típico (`--resolucao`).** A curva de carga da BDGD tem 96 pontos (15 min), e o dia é simulado
+nessa resolução: a simulação, o despacho das baterias e a otimização usam passos de 15 min (num `.dss` qualquer, 1 h).
+Em passos de 1 h, o otimizador via só a carga das horas cheias. No 864920023 da Copel, ele via 3.678 kW às 19h e
+3.622 kW às 20h, mas não o pico de 3.970 kW das 19h30: a bateria descarregava das 18h30 às 19h30 e parava bem antes
+desse pico. A solução "resolvia" o dia típico e deixava intervalos fora do limite no teste em 1 minuto. Cada simulação
+do dia custa proporcionalmente aos passos (15 min = 4 vezes 1 h); `--resolucao 60` volta ao passo horário.
+
 **Rede reparada do projeto BDGD.** O cadastro da BDGD costuma ter a rede partida (chaves que ilham consumidores,
 trechos sem ligação): na Copel, a conversão própria perde alimentadores inteiros (o 876920010 sai com 0 consumidores,
 34 mil elementos desconectados). O projeto [BDGD](https://github.com/ortolanu/BDGD) conserta essa conectividade e
@@ -43,7 +50,10 @@ grava a rede reparada num snapshot (`network.adjusted.bdgdnet`). Com o clone del
 do BDGD: o snapshot é procurado em `Downloads\data` (a pasta baixada do projeto) ou indicado com `--rede <pasta>`;
 `--rede nenhuma` volta à conversão própria. A BDGD informada precisa ser a mesma de onde o snapshot saiu. Nessa rede, a
 GD existente (com `--gd-bdgd`) é dimensionada pela energia medida e a curva do PVGIS, e os reguladores recebem o
-mesmo alvo automático (1,03 pu, ou o `--vreg-max`). Sem o clone, o ProjetoDSS compila sem essa entrada.
+mesmo alvo automático (1,03 pu, ou o `--vreg-max`). A energia medida às vezes é uma leitura acumulada: no 841640005,
+uma GD de 40 kW virou 121,7 kWp em janeiro, num trafo de 10 kVA, e a barra foi a 1,24 pu. Por isso o pico da GD fica
+limitado ao POT_INST (o inversor não injeta mais que a placa; o projeto BDGD só limita acima de 5 vezes); o programa
+avisa quantas GD foram limitadas, e `--gd-teto <x>` muda o múltiplo. Sem o clone, o ProjetoDSS compila sem essa entrada.
 
 Na BDGD, o cadastro de fases nem sempre é coerente (ramal numa fase que o trecho de BT não tem,
 consumidor fase-neutro em ramal sem neutro, regulador com ligações diferentes em cada lado...). Isso
@@ -102,28 +112,109 @@ Cuidados que apareceram nos testes com a Copel:
   trafo de 45 kVA); sem o desligamento dos inversores por sobretensão (NBR 16149), esses podem não
   convergir.
 
-## Teste com nuvens
+## Pré-diagnóstico
 
-A otimização simula o dia em passos de 1 h com uma curva solar suave, e assim não vê a geração saltar com a
-passagem de nuvens (ex.: 100 %, 20 %, 80 %, 30 % em poucos minutos). Esses saltos fazem a tensão oscilar e
-os reguladores trocarem de tap muitas vezes (Reno et al., Sandia, IEEE PVSC 2016; ORNL, simulação de um ano em
-passos de 1 min no OpenDSS). Por isso, ao fim, a solução é simulada em **passos de 1 minuto** com a geração
-solar (PVSystem e a GD da BDGD) multiplicada por um perfil sintético de nuvens: trechos de céu claro e de
-nuvem com duração sorteada (média de 8 e 5 min) e, em cada nuvem, 15 a 65 % da geração de céu claro. A mesma
-nuvem cobre toda a GD ao mesmo tempo, então é um caso exigente.
+Antes da otimização (que pode levar 30 min), uma avaliação de segundos diz se o caso tem chance com baterias. Ela
+**cancela a otimização** quando a violação está espalhada pela rede: 200 barras ou mais **e** ao menos 4 % das
+barras candidatas em subtensão (fora a crítica pré-existente) ou em sobretensão. A regra foi calibrada em 60 casos
+reais da Copel: os resolvidos tinham no máximo 79 barras em subtensão, e nenhum com 200 ou mais foi resolvido. Entre
+50 e 200 barras, o caso é marcado como difícil e a otimização segue.
 
-São três simulações: sem nuvem com as baterias (a referência na mesma resolução), com nuvem sem as baterias e
-com nuvem com as baterias. A saída mostra os minutos com sobre e subtensão, a maior variação de tensão de um
-minuto para o outro, os minutos com variação rápida (acima de 3 % na MT ou 5 % na BT, IEEE 1547-2018) e as
-operações de tap, e diz se a solução continua válida com as nuvens (`teste_nuvem.csv`; minuto a minuto em
-`teste_nuvem_minutos.csv`), com o horário e o nó da pior tensão e da maior variação. Quando a maior variação
-aparece também sem nuvem, a saída avisa que ela vem das baterias (que mudam de potência de uma vez), não das
-nuvens. As baterias seguem o despacho horário (não reagem às nuvens); o volt-var age a cada minuto.
+O pré-diagnóstico também lista os **elementos problemáticos** (`elementos_problematicos.csv`): trafos e linhas
+acima da capacidade no pior horário de subtensão e no de sobretensão. Acima de 300 %, ou com barra abaixo de 0,6 pu,
+o mais provável é erro de cadastro (ex.: GD maior que o trafo). Os indicadores ficam em `pre_diagnostico.csv`.
+No 876920010, o resultado sai em 1,5 min em vez de 45. Num caso inviável, o programa avisa e **pergunta** se
+deve otimizar mesmo assim (num lote, sem terminal para responder, pula a otimização). `--sem-pre-diagnostico` otimiza
+sem perguntar;
+`--so-pre-diagnostico` para depois dele, para triar muitos alimentadores rapidamente.
 
-O teste leva de 20 s a uns 15 min conforme o tamanho da rede (12 min num alimentador da Copel com 11 mil
-consumidores; a simulação sem baterias roda em paralelo). `--sem-nuvem` o desliga e `--semente-nuvem <n>` troca o perfil sintético. Com `--nuvem-arquivo <csv>`, o perfil
-vem de uma medição (ex.: estações da rede SONDA, do INPE): o índice de céu claro (irradiância medida / de céu
-claro, de 0 a 1), um valor por linha, 1440 valores (1 por minuto) ou 288 (5 min), 96 (15 min) etc.
+## Teste da solução em outros dias
+
+As baterias são dimensionadas num dia só (o dia típico da BDGD, de céu claro, em passos de 15 min) e seguem o
+despacho fixo dele. Um dia real é diferente: tem nuvem, dia encoberto, domingo com carga baixa. Por isso, ao
+fim, a solução é simulada em **passos de 1 minuto** em quatro dias, sem e com as baterias:
+
+| Dia | O que muda | O que testa |
+| --- | --- | --- |
+| Céu claro | nada (o dia típico em 1 minuto) | a referência |
+| Parcialmente nublado | nuvens passando pelas usinas | variação rápida, reguladores |
+| Nublado | geração a 30 % do céu claro o dia todo (`--nublado`) | baterias carregando sem sol (puxam da rede) |
+| Domingo | a carga do dia típico DO da mesma rede, céu claro | o pior caso de sobretensão |
+
+O domingo usa o master do dia DO ao lado do usado (`case_01_DU.dss` → `case_01_DO.dss`); sem ele, a carga
+toda a 75 %. Rodando já com `--dia DO`, o domingo sai do teste.
+
+**Nuvens.** O perfil parcialmente nublado alterna céu claro e nuvem com duração sorteada (média de 8 e 5 min) e,
+em cada nuvem, 15 a 65 % da geração de céu claro (Reno et al., Sandia, IEEE PVSC 2016; Lave e Kleissl). As
+nuvens **andam com o vento**: cada usina vê o mesmo céu com o atraso da distância na direção do vento
+(`--nuvem-vento`, padrão 10 m/s; `--nuvem-rumo`, padrão 90°, de oeste para leste). Assim as usinas espalhadas
+pelo alimentador são cobertas uma depois da outra e a soma da GD varia menos que cada usina, como num
+alimentador real. A posição vem das coordenadas das barras (longitude e latitude da BDGD); sem elas, da
+distância elétrica até a subestação. A nuvem não tem largura: usinas lado a lado na direção perpendicular ao
+vento veem o mesmo céu, então a suavização é a menor possível para a distância.
+
+**Como a violação é medida.** Além dos minutos com sobre e subtensão, o teste usa a medida do PRODIST
+(Módulo 8): a tensão em regime é lida em médias de 10 minutos, então um pico de 1 ou 2 minutos pesa pouco. Para
+cada dia saem os intervalos de 10 min (de 144) com algum nó fora dos limites e, no nó mais atingido, a % do dia
+fora (a conta do DRP/DRC, cujo limite é 3 % no DRP; aqui num dia e sem separar precária de crítica). Saem também
+a maior variação de tensão de um minuto para o outro, os minutos com variação rápida (acima de 3 % na MT ou 5 %
+na BT, IEEE 1547-2018) e as operações de tap. Cada dia recebe um veredito com as baterias (resolvido, melhora,
+não muda ou PIORA); a tabela fica em `teste_dias.csv` e o minuto a minuto em `teste_dias_minutos.csv`. Quando a
+maior variação do dia nublado aparece também no céu claro, a saída avisa que ela vem das baterias (que mudam de
+potência de uma vez), não das nuvens.
+
+As baterias seguem o despacho fixo do dia típico em todos os dias (não reagem ao dia que acontece); o volt-var
+age a cada minuto. O teste leva de 1 a uns 30 min conforme o tamanho da rede (as simulações com baterias e
+volt-var rodam só no motor principal). `--sem-teste-dias` o desliga e `--semente-nuvem <n>` troca o perfil
+sintético. Com `--nuvem-arquivo <csv>`, o perfil vem de uma medição (ex.: estações da rede SONDA, do INPE): o
+índice de céu claro (irradiância medida / de céu claro, de 0 a 1), um valor por linha, 1440 valores (1 por
+minuto) ou 288 (5 min), 96 (15 min) etc.
+
+`--avaliar <baterias.csv>` pula a otimização e avalia as baterias de uma rodada anterior (o `baterias.csv` dela)
+no dia típico, na falta e nos outros dias; serve para retestar uma solução com outra opção (ex.: outra `--resolucao`).
+
+As baterias da solução também saem em `baterias.dss` (curvas de despacho, `Storage` e volt-var), para outra
+ferramenta com a mesma rede dar `redirect` depois do circuito. A auditoria de alimentador do projeto BDGD aceita esse
+arquivo em `--storage`, e os dois relatórios dela (sem e com baterias) comparam a mesma rede no mesmo dia:
+
+```
+Bdgd.OpenDss audit 823620054 --gdb <gdb> --snapshot network.adjusted.bdgdnet --adjusted --month 1 --day DU \
+    --head-pu 1.03 --reg-pu 1.03 --out saida/823620054_auditoria/com_baterias --storage saida/823620054_15min/baterias.dss
+```
+
+O despacho é o do mês e dia da otimização (aqui, 01 DU): auditar outro mês testa a mesma bateria com outra carga.
+
+## Baterias numa falta (ilhamento)
+
+As baterias são compradas para a tensão, mas numa falta poderiam funcionar como gerador da parte da rede que fica
+ligada a elas. Ao fim, o programa calcula **por quanto tempo** cada bateria da solução seguraria sozinha a sua
+**ilha**, se a falta começasse em cada passo do dia típico:
+
+- **A ilha:** as barras que continuam ligadas à bateria quando a proteção a montante abre. Na BT, é o circuito de BT
+  do trafo; na MT, o trecho entre as chaves da BDGD (UNSE). Se não há chave até a subestação, é o alimentador inteiro.
+- **Potência:** a carga da ilha (kW e kVA) precisa caber no inversor. Quando passa, a ilha cai (ou é preciso cortar
+  carga), mesmo com energia sobrando.
+- **Energia:** a que o despacho de tensão deixou armazenada naquele horário, até a reserva, sem recarga durante a falta.
+  A GD dos consumidores fica fora da conta (pela NBR 16149, ela desliga quando a rede cai).
+
+O resumo sai no console e o passo a passo em `ilhamento.csv` (`--sem-ilhamento` desliga). No 864920023, as duas
+baterias de 50 kW / 100 kWh estão na BT, cada uma num circuito de 150 a 180 consumidores (carga média de 32 a 37 kW).
+De manhã e à tarde, elas seguram a ilha por 1,5 a 2,5 h (a mediana é 1,5 h). Das 17h às 22h, não seguram nada: a carga da ilha
+(55 a 68 kVA) passa do inversor, e a energia já foi gasta no suporte de tensão. O despacho de tensão e o de reserva
+disputam a mesma energia, justamente no horário de ponta.
+
+O que a conta **não** cobre, e que decide se o ilhamento é viável na prática:
+
+- **Inversor formador de rede (grid-forming)**, que impõe tensão e frequência. O inversor comum (grid-following)
+  só segue a rede e não forma uma ilha. Na BT, ele precisa ser a **4 fios**: as cargas são fase-neutro, e o modelo
+  liga o BESS em delta.
+- **Separação da ilha:** um dispositivo que a isole da rede em falta (sem ele, a bateria energiza o trafo pelo lado
+  de BT e a MT até o fusível aberto, um risco para as equipes) e que a ressincronize para religar.
+- **Proteção da ilha:** a corrente de curto do inversor é de 1 a 1,5 vez a nominal e não queima os fusíveis da BT.
+  A ilha precisa de proteção própria.
+- **Partida a frio:** ao energizar a ilha, a corrente de partida (motores, geladeiras) pode passar do inversor.
+- **Regulação:** a GD de consumidor tem anti-ilhamento obrigatório. O ilhamento intencional de uma rede da
+  distribuidora precisa de procedimento e de acordo com ela.
 
 ## Resultados
 
@@ -142,7 +233,9 @@ src/ProjetoDSS/        o programa
   OtimizadorBaterias.cs  escolha das baterias (construção gulosa, busca local, reconstruções)
   Modelos.cs             resultados, baterias e despacho
   Relatorios.cs          saídas no console e CSV
-  Nuvens.cs              perfil sintético de nuvens do teste final em passos de 1 minuto
+  PreDiagnostico.cs      avaliação rápida antes da otimização e elementos problemáticos
+  Ilhamento.cs           autonomia das baterias como gerador numa falta (a ilha de cada uma)
+  Nuvens.cs              céus do teste da solução em outros dias (nuvens com atraso por usina)
   GraficoPerfil.cs       gráfico HTML do perfil de tensão
   ConversaoBdgd.cs       entrada pela BDGD
   RedeBdgd.cs            entrada pela rede reparada do projeto BDGD (snapshot em Downloads\data ou --rede)

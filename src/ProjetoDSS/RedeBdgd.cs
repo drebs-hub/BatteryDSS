@@ -58,8 +58,13 @@ public static class RedeBdgd
         // Reguladores: a BDGD não traz o alvo (o projeto BDGD usa o TEN_OPE); aqui vale a mesma regra da conversão
         // própria, alvo de 1,03 pu (a Copel cadastra TEN_REG 1,1), ou o --vreg-max
         double? alvoReguladores = Config.VregAutomatico ? Config.LimiteSuperiorPu - Config.FolgaVregAutomaticoPu : Config.VregMaxPu;
-        var opcoes = new Bdgd.Core.Dss.Models.DssBuildOptions { HeadPu = Config.VFontePu, RegPu = alvoReguladores };
+        var opcoes = new Bdgd.Core.Dss.Models.DssBuildOptions
+        {
+            HeadPu = Config.VFontePu, RegPu = alvoReguladores, PvCapFactor = Config.TetoGdRede,
+        };
         var modelo = new Bdgd.Core.Dss.Services.DssModelBuilder(opcoes).Build(dados);
+        // GD com energia medida acima do teto (leitura acumulada): o pico fica no POT_INST x --gd-teto
+        int limitadas = modelo.Repairs.Where(r => r.Key.StartsWith("UGBT energy implies more", StringComparison.Ordinal)).Sum(r => r.Value);
         // A GD existente (UGBT pela energia medida e a curva do PVGIS) só entra com --gd-bdgd, como na conversão própria
         if (!Config.IncluirGdBdgd)
             foreach (var cargas in modelo.Loads.Values)
@@ -74,6 +79,9 @@ public static class RedeBdgd
         Console.WriteLine($"Dia típico: {Config.TipoDia} de {Config.Mes:00} | reguladores com alvo " +
                           (alvoReguladores is double alvo ? $"{alvo:F2} pu" : "do TEN_OPE") +
                           (Config.IncluirGdBdgd ? " | GD da BDGD pela energia medida (o --gd-pico não se aplica)" : ""));
+        if (Config.IncluirGdBdgd && limitadas > 0)
+            Console.WriteLine($"AVISO: {limitadas} GD com energia medida acima de {Config.TetoGdRede:0.##}x o POT_INST em algum mês " +
+                              "(provável leitura acumulada): pico limitado a esse valor (--gd-teto)");
         return true;
     }
 #else

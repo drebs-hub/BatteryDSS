@@ -26,6 +26,11 @@ public static class Config
     // sistema FV fica bem abaixo: a energia injetada medida da Copel, espalhada pela curva do PVGIS, dá ~0,57). fp 1.
     // Com 1,0, 9 de 9 alimentadores da Copel com GD testados não convergiam ao meio-dia; com 0,57, convergiram.
     public static double FracaoPicoGd { get; set; } = 0.57;
+    // Rede reparada: a GD é dimensionada pela energia medida no mês, mesmo acima do POT_INST. Uma leitura acumulada
+    // (faturamento de vários meses num só) gera pico maior que o inversor (Copel 841640005: 40 kW instalados viraram
+    // 121,7 kWp em janeiro, num trafo de 10 kVA, e a barra foi a 1,24 pu). O pico fica limitado a este múltiplo do
+    // POT_INST (o projeto BDGD usa 5; 1 = o inversor nunca injeta mais que a placa).
+    public static double TetoGdRede { get; set; } = 1.0;
     public static bool AjustarFasesBt { get; set; } = true;  // corrige fases da BT inconsistentes no cadastro
 
     // Alvo dos reguladores (TEN_REG). Algumas distribuidoras cadastram um alvo acima do limite PRODIST (a Copel
@@ -169,11 +174,42 @@ public static class Config
     // passa a ser resolvida em vez de só "não piorar"; a subtensão crítica segue a regra de sempre.
     public static bool CasoReal { get; set; }
 
-    // TESTE COM NUVENS: ao fim, a solução é simulada em passos de 1 minuto com a geração solar oscilando
-    // (perfil sintético de nuvens, veja Nuvens). Leva de 20 s a uns 15 min conforme o tamanho da rede (--sem-nuvem desliga).
-    public static bool TesteNuvem { get; set; } = true;
+    // RESOLUÇÃO DO DIA TÍPICO (minutos por passo): a simulação do dia, o despacho das baterias e a otimização usam
+    // passos deste tamanho. A curva de carga da BDGD muda a cada 15 min: em passos de 1 h, o otimizador via só a carga
+    // das horas cheias e não o pico do meio da hora (Copel 864920023: 3.678 kW às 19h e 3.970 kW às 19h30), e a
+    // bateria parava bem antes dele. Padrão: 15 min para a BDGD e 60 min para um .dss qualquer (--resolucao). Cada
+    // simulação do dia custa proporcionalmente aos passos (15 min = 4 vezes 1 h).
+    public static int ResolucaoMin { get; set; } = 60;
+    static int? resolucaoInformada;
+    public static int Passos => 24 * 60 / ResolucaoMin;
+    public static double PassoH => ResolucaoMin / 60.0;
+    // Fim do passo (1 a Passos) como hora do dia: o passo 78 de 15 min é "19:30"
+    public static string Relogio(int passo) => $"{passo * ResolucaoMin / 60:00}:{passo * ResolucaoMin % 60:00}";
+
+    // TESTE DA SOLUÇÃO EM OUTROS DIAS: ao fim, a solução (dimensionada no dia típico, em passos de ResolucaoMin) é simulada em
+    // passos de 1 minuto em dias diferentes dele: céu claro, parcialmente nublado, nublado e de carga leve (veja
+    // Program.TestarDias). Leva de 1 a uns 30 min conforme o tamanho da rede (--sem-teste-dias desliga).
+    public static bool TesteDias { get; set; } = true;
+
+    // BATERIAS NUMA FALTA (veja Ilhamento): ao fim, quanto tempo cada bateria seguraria sozinha a sua ilha (o circuito
+    // de BT do trafo ou o trecho entre chaves) se a falta começasse em cada passo do dia (--sem-ilhamento desliga)
+    public static bool Ilhamento { get; set; } = true;
+    // Baterias de uma rodada anterior (o baterias.csv dela): pula a otimização e só avalia essas (--avaliar)
+    public static string? ArquivoBaterias { get; set; }
+
+    // PRÉ-DIAGNÓSTICO (veja PreDiagnostico): antes da otimização, cancela os casos em que a violação está espalhada
+    // pela rede (pedem obra) e lista os elementos problemáticos. --so-pre-diagnostico para depois dele.
+    public static bool UsarPreDiagnostico { get; set; } = true;
+    public static bool SoPreDiagnostico { get; set; }
     public static int SementeNuvem { get; set; } = 1;
     public static string? ArquivoNuvem { get; set; }                // perfil medido no lugar do sintético
+    // As nuvens andam a VelocidadeNuvem (m/s; nuvens baixas, de 5 a 15 m/s) no rumo RumoNuvem (graus a partir do
+    // norte, para onde vão; 90 = do oeste para o leste, o mais comum no Sul e Sudeste com o vento de oeste em altitude)
+    public static double VelocidadeNuvem { get; set; } = 10;
+    public static double RumoNuvem { get; set; } = 90;
+    public static double TransmitanciaNublado { get; set; } = 0.3;  // dia nublado: fração da geração de céu claro
+    // Dia de carga leve quando a rede não tem o master de domingo (fora da rede reparada e da conversão da BDGD)
+    public static double MultCargaLeve { get; set; } = 0.75;
 
     // Multiplica a GD do ponto de quebra antes de alocar baterias (1.0 = exatamente no ponto de quebra).
     public static double MultiplicadorGdEtapa3 { get; set; } = 1.0;
@@ -199,6 +235,8 @@ public static class Config
           --gd-bdgd                inclui a GD já existente na BDGD no caso "sem GD" (padrão: não inclui)
           --gd-pico <fração>       potência da GD da BDGD no pico solar, fração do POT_INST (padrão 0,57;
                                    1 = potência de placa, como o bdgd2opendss)
+          --gd-teto <x>            rede reparada: pico da GD da BDGD (pela energia medida) limitado a x vezes
+                                   o POT_INST (padrão 1; o projeto BDGD usa 5)
           --vreg-max <pu|nenhum>   alvo dos reguladores (TEN_REG). Padrão automático: os cadastrados acima
                                    de 1,05 pu (a Copel usa 1,1, o que deixa a MT acima do limite sem GD)
                                    passam a 1,03 pu, e os demais ficam como cadastrados. Com um valor,
@@ -231,18 +269,32 @@ public static class Config
           --multiplicador <x>      GD da etapa 3 = x vezes a GD do ponto de quebra (padrão 1,0)
           --caso-real              não adiciona GD: aloca baterias para as violações que o circuito já tem
                                    (sobre e subtensão do caso base; com --gd-bdgd, inclui a GD da BDGD)
-          --sem-nuvem              não faz o teste final da solução com nuvens (passos de 1 minuto com a
-                                   geração solar oscilando; de 20 s a uns 15 min conforme a rede)
-          --semente-nuvem <n>      semente do perfil sintético de nuvens (padrão 1)
+          --sem-pre-diagnostico    otimiza sem perguntar mesmo quando o pré-diagnóstico diz que o caso é inviável
+                                   com baterias (violação espalhada: 200 barras ou mais e 4 % das candidatas).
+                                   Sem ela, o programa avisa e pergunta (num lote, sem terminal, pula)
+          --so-pre-diagnostico     só o caso base e o pré-diagnóstico, sem otimizar (triagem rápida de casos)
+          --sem-teste-dias         não faz o teste final da solução em outros dias (passos de 1 minuto: céu
+                                   claro, parcialmente nublado, nublado e domingo; de 1 a uns 30 min conforme a rede)
+          --avaliar <baterias.csv> não otimiza: avalia as baterias do baterias.csv de uma rodada anterior (colunas
+                                   Barra e Modelo; modelos do catálogo em uso) no dia típico, na falta e nos outros dias
+          --sem-ilhamento          não calcula a autonomia das baterias como gerador numa falta (a ilha de cada uma:
+                                   o circuito de BT do trafo ou o trecho entre chaves; saída em ilhamento.csv)
+          --semente-nuvem <n>      semente do perfil sintético do dia parcialmente nublado (padrão 1)
           --nuvem-arquivo <csv>    perfil medido no lugar do sintético: o índice de céu claro (0 a 1), um
                                    valor por linha, 1440 (1 por minuto) ou 288 (5 min), 96 (15 min) etc.
+          --nuvem-vento <m/s>      velocidade das nuvens, que cobrem as usinas uma depois da outra (padrão 10)
+          --nuvem-rumo <graus>     para onde as nuvens andam, a partir do norte (padrão 90: de oeste para leste)
+          --nublado <x>            dia nublado: geração em x do céu claro o dia todo (padrão 0,3)
 
         Otimizador (1º menor custo, 2º menos baterias):
           --tempo-max <min>        limite de tempo da otimização (padrão 30)
           --candidatas <n>         barras avaliadas a cada passo, escolhidas pela triagem (padrão 30)
           --paciencia <n>          barras seguidas sem melhora antes de parar de testar um modelo,
-                                   na ordem da sensibilidade (padrão 4; 0 = testa todas)
+                                   na ordem da sensibilidade (padrão 4; 0 = testa todas). Se nenhuma
+                                   bateria ajudar, o passo é refeito testando todas antes de desistir
           --horas-sensibilidade <n> piores horas de sobre e de subtensão usadas na triagem (padrão 3)
+          --resolucao <min>        passo do dia típico na simulação e no despacho das baterias: 15, 30 ou 60
+                                   (padrão 15 na BDGD, cuja curva de carga é de 15 min, e 60 num .dss qualquer)
           --pre-selecao <n>        em redes com mais candidatas que isso, uma conta linear escolhe as n
                                    que passam pela triagem por sonda (padrão 300; 0 = sonda em todas)
           --iteracoes <n>          reconstruções parciais para escapar de ótimos locais (padrão 15)
@@ -289,10 +341,24 @@ public static class Config
                     case "--sem-voltvar": VoltVar = false; break;
                     case "--threads": Threads = Math.Max(1, (int)Numero(Valor(), a)); break;
                     case "--passo": PassoFator = Numero(Valor(), a); break;
+                    case "--resolucao":
+                        resolucaoInformada = (int)Numero(Valor(), a);
+                        if (resolucaoInformada is not (15 or 30 or 60)) throw new ArgumentException("--resolucao deve ser 15, 30 ou 60.");
+                        break;
                     case "--max-baterias": MaxBaterias = (int)Numero(Valor(), a); break;
                     case "--caso-real": CasoReal = true; break;
                     case "--rede": redeInformada = Valor(); break;
-                    case "--sem-nuvem": TesteNuvem = false; break;
+                    case "--sem-pre-diagnostico": UsarPreDiagnostico = false; break;
+                    case "--so-pre-diagnostico": SoPreDiagnostico = true; break;
+                    case "--sem-teste-dias" or "--sem-nuvem": TesteDias = false; break;
+                    case "--sem-ilhamento": Ilhamento = false; break;
+                    case "--avaliar":
+                        ArquivoBaterias = Path.GetFullPath(Valor());
+                        if (!File.Exists(ArquivoBaterias)) throw new ArgumentException($"Arquivo não encontrado: {ArquivoBaterias}");
+                        break;
+                    case "--nuvem-vento": VelocidadeNuvem = Numero(Valor(), a); if (VelocidadeNuvem <= 0) throw new ArgumentException("--nuvem-vento deve ser maior que 0."); break;
+                    case "--nuvem-rumo": RumoNuvem = Numero(Valor(), a); break;
+                    case "--nublado": TransmitanciaNublado = Numero(Valor(), a); if (TransmitanciaNublado is <= 0 or > 1) throw new ArgumentException("--nublado deve estar entre 0 e 1."); break;
                     case "--semente-nuvem": SementeNuvem = (int)Numero(Valor(), a); break;
                     case "--nuvem-arquivo":
                         ArquivoNuvem = Path.GetFullPath(Valor());
@@ -314,6 +380,10 @@ public static class Config
                     case "--gd-pico":
                         FracaoPicoGd = Numero(Valor(), a);
                         if (FracaoPicoGd is <= 0 or > 1) throw new ArgumentException("--gd-pico deve estar entre 0 e 1.");
+                        break;
+                    case "--gd-teto":
+                        TetoGdRede = Numero(Valor(), a);
+                        if (TetoGdRede <= 0) throw new ArgumentException("--gd-teto deve ser maior que 0.");
                         break;
                     case "--sem-ajuste-fases": AjustarFasesBt = false; break;
                     case "--resolver-subtensao-critica": ResolverSubtensaoCritica = true; break;
@@ -373,6 +443,7 @@ public static class Config
                 if (Alimentador is not null) throw new ArgumentException("--alimentador só vale para uma BDGD (.gdb ou .zip).");
                 if (redeInformada is not null) throw new ArgumentException("--rede só vale para uma BDGD (.gdb ou .zip).");
             }
+            ResolucaoMin = resolucaoInformada ?? (CaminhoBdgd is null ? 60 : 15);
             if (LimiteInferiorPu >= LimiteSuperiorPu) throw new ArgumentException("--vmin deve ser menor que --vmax.");
             if (PassoFator <= 0) throw new ArgumentException("--passo deve ser positivo.");
             if (ToleranciaPioraPu < 0) throw new ArgumentException("--folga não pode ser negativa.");

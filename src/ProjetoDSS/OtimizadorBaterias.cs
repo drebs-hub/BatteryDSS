@@ -75,6 +75,16 @@ public class OtimizadorBaterias
         public double Custo => Baterias.Sum(b => b.Modelo.Custo);
     }
 
+    // Baterias já escolhidas (--avaliar): só simula o dia típico com elas, sem otimizar
+    public Solucao AvaliarDadas(string nome, List<Bateria> baterias)
+    {
+        exigirSubtensao = true;
+        tolSubtensao = 0;
+        Console.WriteLine($"\n===== BATERIAS INFORMADAS (--avaliar): {baterias.Count}, R$ {Custo(baterias):N0} =====");
+        var r = Avaliar(baterias) ?? throw new NaoConvergiuException("O dia típico com as baterias informadas não converge.");
+        return new Solucao(nome, baterias, r, Viavel(r));
+    }
+
     // exigirSubtensao = true: resolve sobre e subtensão. false: resolve a sobretensão sem piorar a subtensão.
     public Solucao Resolver(string nome, bool exigirSubtensao, ResultadoDia cenario)
     {
@@ -149,6 +159,7 @@ public class OtimizadorBaterias
     {
         var atual = inicio.ToList();
         var resAtual = resInicio;
+        bool semPaciencia = false;   // passo refeito testando todas as barras (veja abaixo)
 
         while (!Viavel(resAtual) && !TempoEsgotado())
         {
@@ -157,7 +168,8 @@ public class OtimizadorBaterias
             double e0 = Excesso(resAtual);
             double custoAtual = Custo(atual);
             var opcoes = new List<(Bateria b, ResultadoDia r, double razao)>();
-            bool podado = false;
+            bool podado = false, cortadoPelaPaciencia = false;
+            int paciencia = semPaciencia ? 0 : Config.Paciencia;
 
             foreach (var modelo in catalogo)
             {
@@ -172,7 +184,7 @@ public class OtimizadorBaterias
                 for (int k = 0; k < barras.Count; k++)
                 {
                     if (TempoEsgotado()) break;
-                    if (Config.Paciencia > 0 && semMelhora >= Config.Paciencia) break;
+                    if (paciencia > 0 && semMelhora >= paciencia) { cortadoPelaPaciencia = true; break; }
                     // Simula as próximas barras da lista de uma vez, uma por motor
                     if (k % motores.Quantidade == 0)
                         Antecipar(barras.Skip(k).Take(motores.Quantidade)
@@ -202,6 +214,16 @@ public class OtimizadorBaterias
                 continue;
             }
 
+            // Nada ajudou, mas a paciência cortou a lista de barras: a que ajuda pode estar mais abaixo na ordem da
+            // sensibilidade (Copel 861080011: com a paciência, nenhuma bateria; testando todas, de 23 barras em
+            // subtensão para 2). Refaz o passo testando todas as barras da triagem antes de desistir.
+            if (opcoes.Count == 0 && !podado && cortadoPelaPaciencia)
+            {
+                if (log) Console.WriteLine("   nada ajudou nas primeiras barras de cada modelo; testando todas as barras da triagem");
+                semPaciencia = true;
+                continue;
+            }
+
             if (opcoes.Count == 0)
             {
                 if (log)
@@ -211,6 +233,7 @@ public class OtimizadorBaterias
                 break;
             }
 
+            semPaciencia = false;
             var ordenadas = opcoes.OrderByDescending(o => o.razao).ToList();
             var escolha = aleatorio ? ordenadas[rnd.Next(Math.Min(3, ordenadas.Count))] : ordenadas[0];
             atual.Add(escolha.b);
@@ -390,7 +413,15 @@ public class OtimizadorBaterias
     ResultadoDia? Avaliar(List<Bateria> baterias)
     {
         string chave = Chave(baterias);
-        if (cache.TryGetValue(chave, out var r)) return r;
+        // O cache vale entre os Resolver, e a melhor solução de cada um começa vazia: um conjunto simulado no objetivo
+        // anterior também precisa disputar a melhor solução (Copel 861080011: a busca local aceitava a BESS-100 de
+        // R$ 520 mil, vinda do cache, mas a solução entregue ficava a de R$ 560 mil)
+        if (cache.TryGetValue(chave, out var r))
+        {
+            if (Viavel(r) && (incumbente is null || Melhor(baterias, incumbente)))
+                (incumbente, resIncumbente) = (baterias.ToList(), r);
+            return r;
+        }
         avaliacoes++;
         if (!antecipadas.Remove(chave, out var saida))
         {
