@@ -1,0 +1,12 @@
+﻿Mes;Abaixo da faixa (antes);Abaixo da faixa (com baterias);Pior tensao pu (antes);Pior tensao pu (com baterias);Horas com subtensao (antes);Horas com subtensao (com baterias);Acima da faixa (antes);Acima da faixa (com baterias);DRP > 3% (antes);DRP > 3% (com baterias)
+01 (jan);0;0;0,9212;0,9377;0,00;0,00;0;0;0;0
+02 (fev);150;0;0,8921;0,9213;2,75;0,00;0;0;59;0
+03 (mar);40;0;0,9120;0,9336;0,75;0,00;0;0;0;0
+04 (abr);0;0;0,9214;0,9377;0,00;0,00;0;0;0;0
+05 (mai);37;0;0,9167;0,9347;0,50;0,00;0;0;0;0
+06 (jun);69;0;0,9015;0,9284;1,25;0,00;0;0;40;0
+07 (jul);54;0;0,9048;0,9289;1,00;0,00;0;0;40;0
+08 (ago);102;0;0,8944;0,9240;2,25;0,00;0;0;40;0
+09 (set);104;0;0,8957;0,9247;2,00;0,00;0;0;40;0
+10 (out);54;0;0,9055;0,9304;1,00;0,00;0;0;36;0
+11 (nov);111;0;0,8949;0,9244;2,25;0,00;0;0;40;0

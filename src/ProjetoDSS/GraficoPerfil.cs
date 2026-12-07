@@ -13,10 +13,15 @@ public static class GraficoPerfil
     {
         if (perfis.Length > 3) throw new ArgumentException("No máximo 3 cenários por gráfico.");
 
+        // bt: o nó usa o limite inferior da BT (PRODIST: 0,92 pu na BT, 0,93 na MT; iguais com --vmin)
         object Serie(Perfil p) => new
         {
             nome = p.Nome,
-            pontos = p.Pontos.Select(x => new { b = x.Barra, f = x.Fase, x = Math.Round(x.DistKm, 3), y = Math.Round(x.Pu, 5) }),
+            pontos = p.Pontos.Select(x => new
+            {
+                b = x.Barra, f = x.Fase, x = Math.Round(x.DistKm, 3), y = Math.Round(x.Pu, 5),
+                bt = Config.LimiteInferiorProdist(x.Barra) != Config.LimiteInferiorPu,
+            }),
             trechos = p.Trechos.Select(t => new[] { Math.Round(t.X1, 3), Math.Round(t.Y1, 5), Math.Round(t.X2, 3), Math.Round(t.Y2, 5) }),
         };
 
@@ -26,6 +31,7 @@ public static class GraficoPerfil
             subtitulo,
             limSup = Config.LimiteSuperiorPu,
             limInf = Config.LimiteInferiorPu,
+            limInfBt = Config.VminUsuario ? Config.LimiteInferiorPu : Config.LimiteInferiorBtPu,
             series = perfis.Select(Serie),
             baterias = (baterias ?? []).GroupBy(b => b.Barra).Select(g => new
             {
@@ -126,7 +132,8 @@ document.getElementById('sub').textContent =
 
 document.getElementById('legenda').innerHTML =
   D.series.map((s, i) => `<span><i class="chave" style="background:${COR[i]}"></i>${s.nome}</span>`).join('') +
-  `<span><i class="chave" style="background:var(--limite)"></i>Limites ${fmt(D.limInf, 2)} e ${fmt(D.limSup, 2)} pu</span>` +
+  `<span><i class="chave" style="background:var(--limite)"></i>Limites ${D.limInfBt !== D.limInf
+    ? `${fmt(D.limInf, 2)} (MT), ${fmt(D.limInfBt, 2)} (BT)` : fmt(D.limInf, 2)} e ${fmt(D.limSup, 2)} pu</span>` +
   (D.baterias.length ? `<span><svg style="width:12px;height:10px" viewBox="0 0 12 10"><path d="M6 0 L12 10 L0 10 Z" fill="var(--ink-2)"/></svg>Bateria instalada</span>` : '');
 
 // ----- escalas -----
@@ -135,7 +142,8 @@ const todos = D.series.flatMap(s => s.pontos);
 const passoBonito = alvo => { const p = 10 ** Math.floor(Math.log10(alvo)); return [1, 2, 5, 10].map(m => m * p).find(v => v >= alvo); };
 const xPasso = passoBonito(Math.max(...todos.map(p => p.x)) / 6);
 const xMax = Math.ceil(Math.max(...todos.map(p => p.x)) / xPasso) * xPasso;
-const yLo = Math.floor((Math.min(D.limInf, ...todos.map(p => p.y)) - 0.005) * 100) / 100;
+const yLo = Math.floor((Math.min(D.limInf, D.limInfBt, ...todos.map(p => p.y)) - 0.005) * 100) / 100;
+const viola = (v, bt) => v > D.limSup || v < (bt ? D.limInfBt : D.limInf);
 const yHi = Math.ceil((Math.max(D.limSup, ...todos.map(p => p.y)) + 0.005) * 100) / 100;
 const yPasso = (yHi - yLo) > 0.12 ? 0.02 : 0.01;
 const X = v => M.l + v / xMax * (W - M.l - M.r);
@@ -152,8 +160,11 @@ svg += `<line x1="${M.l}" x2="${W - M.r}" y1="${H - M.b}" y2="${H - M.b}" stroke
 svg += `<text x="${(M.l + W - M.r) / 2}" y="${H - 6}" text-anchor="middle">Distância da subestação (km)</text>`;
 svg += `<text transform="translate(14 ${(M.t + H - M.b) / 2}) rotate(-90)" text-anchor="middle">Tensão (pu)</text>`;
 
-for (const [lim, nome] of [[D.limSup, 'máx.'], [D.limInf, 'mín.']]) {
-  svg += `<line x1="${M.l}" x2="${W - M.r}" y1="${Y(lim)}" y2="${Y(lim)}" stroke="var(--limite)" stroke-width="1"/>`;
+const limites = D.limInfBt !== D.limInf
+  ? [[D.limSup, 'máx.', ''], [D.limInf, 'MT', ''], [D.limInfBt, 'BT', ' stroke-dasharray="4 3"']]
+  : [[D.limSup, 'máx.', ''], [D.limInf, 'mín.', '']];
+for (const [lim, nome, traco] of limites) {
+  svg += `<line x1="${M.l}" x2="${W - M.r}" y1="${Y(lim)}" y2="${Y(lim)}" stroke="var(--limite)" stroke-width="1"${traco}/>`;
   svg += `<text class="rotulo-limite" x="${W - M.r + 8}" y="${Y(lim) + 4}">${nome}</text>`;
 }
 
@@ -167,22 +178,33 @@ D.series.forEach((s, i) => {
 
 // ----- marcadores só onde há violação (seleção, não um ponto em cada nó) -----
 D.series.forEach((s, i) => {
-  for (const p of s.pontos.filter(p => p.y > D.limSup || p.y < D.limInf))
+  for (const p of s.pontos.filter(p => viola(p.y, p.bt)))
     svg += `<circle cx="${X(p.x)}" cy="${Y(p.y)}" r="5" fill="${COR[i]}" stroke="var(--surface)" stroke-width="2"/>`;
 });
 
 // ----- baterias: triângulo sobre o eixo x na distância da barra, com rótulo -----
-for (const b of D.baterias) {
-  const bx = X(b.x), by = H - M.b;
+// Rótulos de baterias próximas não cabem lado a lado: cada um sobe para a primeira fileira livre (largura estimada
+// em 6,5 px por caractere), da esquerda para a direita.
+// Os rótulos vão por último, por cima das linhas-guia (o halo da cor do fundo apaga a linha atrás do texto).
+const fileiras = [];
+let rotulos = '';
+for (const b of D.baterias.slice().sort((a, c) => a.x - c.x)) {
+  const bx = X(b.x), by = H - M.b, texto = `${b.barra} · ${b.rotulo}`, meia = texto.length * 3.25 + 4;
+  let f = fileiras.findIndex(fim => fim < bx - meia);
+  if (f < 0) f = fileiras.push(0) - 1;
+  fileiras[f] = bx + meia;
   svg += `<path d="M${bx} ${by - 12} L${bx + 6} ${by - 2} L${bx - 6} ${by - 2} Z" fill="var(--ink-2)"/>`;
-  svg += `<text class="rotulo-limite" x="${bx}" y="${by - 16}" text-anchor="middle">${b.barra} · ${b.rotulo}</text>`;
+  if (f > 0) svg += `<line x1="${bx}" x2="${bx}" y1="${by - 13}" y2="${by - 14 - 14 * f}" stroke="var(--axis)" stroke-width="1"/>`;
+  rotulos += `<text class="rotulo-limite" x="${bx}" y="${by - 16 - 14 * f}" text-anchor="middle" ` +
+             `style="paint-order:stroke;stroke:var(--surface);stroke-width:4px">${texto}</text>`;
 }
+svg += rotulos;
 
 // ----- camada de hover: um alvo por nó, maior que a marca -----
 const chave = p => p.b + '.' + p.f;
 const porNo = new Map();
 D.series.forEach((s, i) => s.pontos.forEach(p => {
-  if (!porNo.has(chave(p))) porNo.set(chave(p), { b: p.b, f: p.f, x: p.x, v: [] });
+  if (!porNo.has(chave(p))) porNo.set(chave(p), { b: p.b, f: p.f, x: p.x, bt: p.bt, v: [] });
   porNo.get(chave(p)).v[i] = p.y;
 }));
 const nos = [...porNo.values()];
@@ -227,11 +249,11 @@ el.addEventListener('mouseleave', esconder);
 
 // ----- tabela -----
 const linhas = nos.slice().sort((a, b) => a.x - b.x || a.b.localeCompare(b.b) || a.f - b.f);
-const cls = v => (v > D.limSup || v < D.limInf) ? ' class="viola"' : '';
+const cls = (v, bt) => viola(v, bt) ? ' class="viola"' : '';
 document.getElementById('tabela').innerHTML =
   `<tr><th>Barra</th><th>Fase</th><th>Distância (km)</th>${D.series.map(s => `<th>${s.nome} (pu)</th>`).join('')}</tr>` +
   linhas.map(n => `<tr><td>${n.b}</td><td>${FASE[n.f - 1]}</td><td>${fmt(n.x, 2)}</td>` +
-    n.v.map(v => `<td${cls(v)}>${fmt(v, 4)}</td>`).join('') + `</tr>`).join('');
+    n.v.map(v => `<td${cls(v, n.bt)}>${fmt(v, 4)}</td>`).join('') + `</tr>`).join('');
 </script>
 </body>
 </html>

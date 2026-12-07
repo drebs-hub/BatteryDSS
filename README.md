@@ -1,18 +1,63 @@
-# ProjetoDSS
+# BatteryDSS
 
-Estudo de geração distribuída (GD) e baterias no OpenDSS. Para um alimentador, o programa:
+**Alocação, dimensionamento e despacho de baterias (BESS) para regularizar a tensão de alimentadores reais
+dentro do PRODIST (Módulo 8).** A rede vem direto da BDGD da ANEEL e é simulada no OpenDSS em passos de 15 min.
+O programa escolhe a barra e o modelo de cada bateria com o menor custo e testa a solução em outros meses e dias.
 
-1. simula o dia (24 h) **sem GD** (caso base);
-2. aumenta a GD fotovoltaica (um PV por carga, proporcional ao kW dela) até alguma barra passar de
-   1,05 pu: encontra a **hosting capacity** e o **ponto de quebra** (varredura + busca binária);
-3. escolhe **baterias** (barra + modelo do catálogo) que eliminam a sobretensão **e** a subtensão
-   com o **menor custo** (e, empatando, com menos baterias).
+![Perfil de tensão do alimentador 805880014 no pior horário, com as 5 baterias](docs/perfil_tensao_805880014.png)
 
-Com `--caso-real`, o passo 2 é pulado: as baterias resolvem as violações que o alimentador **já tem**
-(veja [Caso real](#caso-real)).
+*Alimentador 805880014 (Copel, 3.944 consumidores), fevereiro às 20h15, o pior horário de subtensão: a tensão de
+cada barra pela distância até a subestação, sem e com as 5 baterias da solução. Os limites do PRODIST são 0,93 pu
+na MT, 0,92 pu na BT e 1,05 pu.*
+
+Para um alimentador, o programa:
+
+1. simula o dia típico (96 passos de 15 min) e encontra as violações de tensão que ele **já tem**
+   (`--caso-real`), ou aumenta a GD fotovoltaica até achar a **hosting capacity** (modo padrão);
+2. escolhe **baterias** (barra + modelo do catálogo, trifásicas ou monofásicas na BT) que eliminam a
+   sobretensão **e** a subtensão com o **menor custo**, e o despacho delas (carga, descarga e volt-var);
+3. testa a solução em outros dias (nuvens, nublado, domingo, em passos de 1 minuto), em outros meses
+   (`--avaliar`) e numa falta (ilhamento), e exporta as baterias para a auditoria independente do projeto BDGD.
 
 O alimentador pode vir de um `.dss` qualquer ou direto da **BDGD da ANEEL** (`.gdb` ou o `.zip`
 dos Dados Abertos), convertida para OpenDSS pela metodologia de perdas técnicas da ANEEL.
+
+## Resultados
+
+**Triagem da Copel.** As auditorias de tensão dos 1.934 alimentadores da Copel (feitas pelo projeto
+[BDGD](https://github.com/ortolanu/BDGD)) passaram pelo funil de `scripts/triagem_auditorias.py`:
+
+| Etapa | Alimentadores |
+|---|---:|
+| Auditados | 1.934 |
+| Com consumidores em subtensão | 1.298 |
+| Porte ≥ 2.000 consumidores e ≥ 50 em subtensão | 695 |
+| … e pior tensão ≥ 0,85 pu (subtensão tratável, não obra) | 217 |
+| … e ≥ 60 % dos violados em 3 trafos (violação concentrada) | 170 |
+| … e esses trafos até 150 % de carga (sem erro de cadastro aparente) | **129 candidatos** |
+
+**O melhor caso: 805880014 (3.944 consumidores, 13,8 kV).** Otimizado no pior mês (fevereiro) com
+`--caso-real --mes 2 --vfonte 1.03 --gd-bdgd --monofasicas`, saem **5 baterias por R$ 420 mil**: uma de
+50 kW / 100 kWh e quatro monofásicas de 5 kW / 10 kWh na BT. As mesmas baterias, com o despacho refeito
+para a carga de cada mês, foram verificadas pela auditoria do projeto BDGD, que conta **todos** os consumidores:
+
+| Mês | Consumidores fora da faixa (sem → com) | Pior tensão, pu (sem → com) | Consumidores com DRP > 3 % (sem → com) |
+|---|---:|---:|---:|
+| Jan | 0 → 0 | 0,921 → 0,938 | 0 → 0 |
+| **Fev** | **150 → 0** | **0,892 → 0,921** | **59 → 0** |
+| Mar | 40 → 0 | 0,912 → 0,934 | 0 → 0 |
+| Abr | 0 → 0 | 0,921 → 0,938 | 0 → 0 |
+| Mai | 37 → 0 | 0,917 → 0,935 | 0 → 0 |
+| Jun | 69 → 0 | 0,902 → 0,928 | 40 → 0 |
+| Jul | 54 → 0 | 0,905 → 0,929 | 40 → 0 |
+| Ago | 102 → 0 | 0,894 → 0,924 | 40 → 0 |
+| Set | 104 → 0 | 0,896 → 0,925 | 40 → 0 |
+| Out | 54 → 0 | 0,906 → 0,930 | 36 → 0 |
+| Nov | 111 → 0 | 0,895 → 0,924 | 40 → 0 |
+
+Nenhum consumidor fica fora da faixa em nenhum mês, e os que gerariam compensação por DRP somam 295 no ano, contra 0
+com as baterias. Dezembro ficou fora: a energia dele na BDGD é o dobro da de novembro (erro de dado). As baterias, o
+resumo por mês e a triagem completa estão em [docs/resultados/](docs/resultados/).
 
 ## Como usar
 
@@ -216,7 +261,7 @@ O que a conta **não** cobre, e que decide se o ilhamento é viável na prática
 - **Regulação:** a GD de consumidor tem anti-ilhamento obrigatório. O ilhamento intencional de uma rede da
   distribuidora precisa de procedimento e de acordo com ela.
 
-## Resultados
+## Saídas
 
 Os resultados ficam em `saida/<circuito ou alimentador>/`: comparações em CSV (abrem no Excel),
 gráficos de perfil de tensão em HTML, a lista de baterias escolhidas e, para a BDGD, o circuito
@@ -246,6 +291,8 @@ src/Bdgd/              leitura da BDGD (GDAL) e conversão de alimentadores para
   OpenDss/BtPhaseRepair.cs             ajuste das fases da BT inconsistentes no cadastro
   OpenDss/BdgdCodes.cs, DayTypes.cs    tabelas de códigos da BDGD e contagem de dias úteis/sábados/domingos
 tests/Bdgd.Tests/      testes do conversor (dotnet test)
+scripts/               triagem dos alimentadores a partir das auditorias do projeto BDGD
+docs/                  imagem do README e resultados do caso 805880014 (baterias, resumo anual, triagem)
 ```
 
 ## Créditos
@@ -254,3 +301,5 @@ A conversão BDGD → OpenDSS é um porte para C# do
 [bdgd2opendss](https://github.com/PauloRadatz/bdgd2opendss), de Paulo Radatz e colaboradores
 (licença MIT, veja THIRD_PARTY_NOTICES.md). As diferenças em relação ao original estão listadas
 no início de `src/Bdgd/OpenDss/OpenDssExporter.cs`.
+
+O código deste repositório é distribuído sob a licença MIT (veja LICENSE).
